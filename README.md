@@ -80,15 +80,7 @@ bt_phy.py                Bluetooth BR/EDR physical layer (build + analyse packet
 bt_sniff.py              BLE + Classic receive / decode library
 b210_cal.py              Calibration helper (reads b210_cal.json if present)
 
-b210_bt_tester.py        Standalone loopback analyzer (superseded by the suite)
-b210_bt_sniffer.py       Standalone receive-only sniffer
-b210_explorer.py         Interactive tune / filter explorer with a live block diagram
-b210_calibrate.py        Self-calibration routine (no external equipment needed)
-usrp_fm_radio.py         FM broadcast + airband (AM) receiver with optional speech-to-text
-usrp_live_spectrum.py    Simple live spectrum / waterfall
-usrp_b210_test.py        Minimal board bring-up test
-
-launchers/               Windows .bat launchers for each tool
+launchers/               Windows .bat launchers (run + simulation)
 docs/                    Notes and screenshots
 ```
 

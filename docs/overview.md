@@ -31,27 +31,12 @@ The **Walkthrough** tab animates exactly this chain, one block at a time.
   needs the UAP, so content is not decoded.
 
 ### `b210_cal.py` — calibration helper
-- Reads `b210_cal.json` (produced by `b210_calibrate.py`) and exposes `corrected(freq)`, `ppm()`,
-  `is_spur()`. Everything degrades gracefully to a no-op if the file is absent.
+- Reads an optional `b210_cal.json` and exposes `corrected(freq)`, `ppm()`, `is_spur()`.
+  Everything degrades gracefully to a no-op if the file is absent (the default).
 
 ### `b210_suite.py` — the main application
 - Shares one `MultiUSRP` across three tabs; switching tabs reconfigures rate/frequency/antenna rather
   than opening a second connection. The transmitter only runs in the Analyzer tab while **TX ON** is set.
-
-## The standalone tools
-
-These predate the suite and are kept for reference; each runs on its own:
-
-- `b210_bt_tester.py` — the loopback analyzer (now the suite's Analyzer tab + Walkthrough).
-- `b210_bt_sniffer.py` — the receive-only sniffer (now the suite's Sniffer tab).
-- `b210_explorer.py` — tune frequency / gain / bandwidth / filters and watch, on a live block diagram,
-  which hardware stage changes; with FM/AM audio.
-- `b210_calibrate.py` — estimates the board's frequency error from a strong reference (e.g. DAB+ or FM)
-  with no external equipment, plus a noise-vs-gain curve and a spur map; writes `b210_cal.json`.
-- `usrp_fm_radio.py` — FM broadcast and AM airband receiver with a spectrum/waterfall GUI and optional
-  Whisper speech-to-text for airband.
-- `usrp_live_spectrum.py` — minimal live spectrum / waterfall.
-- `usrp_b210_test.py` — bring-up test (connect, read sensors, sweep gain, save a spectrum).
 
 ## Notes on accuracy
 
