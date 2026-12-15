@@ -14,9 +14,15 @@ processed block by block.
 > loopback path uses the transmitter. **Never connect TX to RX without a 30–40&nbsp;dB attenuator,
 > and never transmit into an antenna.** The sniffer and walkthrough never transmit.
 
+![USRP B210 connected over USB to a laptop running the suite](docs/images/setup.jpg)
+
+*The hardware: a USRP B210 connected over USB 3 to the laptop running the suite.*
+
 ---
 
 ## The main app: `b210_suite.py`
+
+![The three tabs: Walkthrough, Analyzer and Sniffer](docs/images/suite_tabs.png)
 
 One window, three tabs (click the tab, or press `1` / `2` / `3`):
 
