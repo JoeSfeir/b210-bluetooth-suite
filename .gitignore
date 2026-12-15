@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Calibration data (board-specific, generated locally)
+b210_cal.json
+
+# Runtime artifacts: snapshots, logs, captures
+*.wav
+*_log.txt
+*_console.txt
+airband_transcript.txt
+bt_sniff_log.csv
+b210_live_spectrum.png
+b210_fm_spectrum.png
+b210_bt_tester.png
+b210_bt_sniffer.png
+b210_explorer.png
+b210_suite.png
+
+# OS
+.DS_Store
+Thumbs.db
