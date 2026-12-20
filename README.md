@@ -1,54 +1,92 @@
-# B210 Bluetooth Suite
+# B210 Bluetooth VSA / VSG Suite
 
-A do-it-yourself **Bluetooth test and learning toolkit** for the
-[Ettus/NI USRP **B210**](https://www.ettus.com/all-products/ub210-kit/) software-defined radio,
-written in Python. It turns a ~400&nbsp;USD SDR into an (uncalibrated) Bluetooth BR/EDR analyzer,
-a receive-only Bluetooth sniffer, and an interactive teaching tool that shows how a packet is
-processed block by block.
+A do-it-yourself **Bluetooth signal generator (VSG) and analyser (VSA)** for the
+[Ettus/NI USRP **B210**](https://www.ettus.com/all-products/ub210-kit/) software-defined radio, written in
+Python. In loopback the board generates Bluetooth BR DH1 test packets and measures its own transmitter
+against the Bluetooth RF test spec. It also includes a receive-only Bluetooth sniffer and an interactive
+simulation that steps a packet through the radio block by block.
+
+![VSA live in loopback: BR DH1, channel 39, all nine RF.TS transmitter tests passing](docs/images/vsa_live.png)
+
+**New here? Read the [manual](docs/manual.md)** — how the B210 works, and its limits on noise figure,
+real-time capture and calibration.
 
 > ⚠️ **Not a certified instrument.** Measurements are indicative only — the B210 is not
 > calibrated against reference equipment, and absolute power is shown relative to the carrier
 > (dBc), not in dBm. Use it to learn and to get in the right ballpark, not for compliance testing.
 
-> 📡 **RF safety.** The analyzer only transmits when you explicitly tick **TX ON**, and only the
-> loopback path uses the transmitter. **Never connect TX to RX without a 30–40&nbsp;dB attenuator,
-> and never transmit into an antenna.** The sniffer and walkthrough never transmit.
-
-![USRP B210 connected over USB to a laptop running the suite](docs/images/setup.jpg)
-
-*The hardware: a USRP B210 connected over USB 3 to the laptop running the suite.*
+> 📡 **RF safety.** The board only transmits while **LOOPBACK** is ON and the VSA or VSG tab is open. **Never connect TX to RX without a 30–40&nbsp;dB attenuator, and never transmit into an
+> antenna.** Simulation, the Sniffer and the Simulation walkthrough never transmit.
 
 ---
 
 ## The main app: `b210_suite.py`
 
-![The three tabs: Walkthrough, Analyzer and Sniffer](docs/images/suite_tabs.png)
-
-One window, three tabs (click the tab, or press `1` / `2` / `3`):
+One window, four tabs (click the tab, or press `1` / `2` / `3` / `4`):
 
 | Tab | What it does | Needs the board? |
 |-----|--------------|------------------|
-| **Walkthrough** | Steps one packet through all 14 processing blocks in slow motion, with a plain-language caption and the active hardware block highlighted. | No |
-| **Analyzer** | Loopback BR/EDR analyzer: transmits Bluetooth packets on RF&nbsp;A, receives them on RF&nbsp;B, decodes them, and grades ICFT, drift, deviation, DEVM, bandwidth and ACP against the Bluetooth RF limits (PASS/FAIL). | Yes (or `--sim`) |
-| **Sniffer** | Receive-only capture of real Bluetooth around you: BLE advertising (ch 37/38/39) and Classic. Shows a live spectrum, waterfall, device table and packet log. | Yes (or `--sim`) |
+| **Simulation** | Steps one packet through all 14 blocks of the radio in slow motion, with a plain-language caption and the active hardware block highlighted. Every step is rebuilt from the actual packet, so changing the standard (BR / EDR 2M / EDR 3M) or the payload (PRBS9 / 11110000 / 10101010) visibly changes the bits, the modulation, the I/Q, the spectrum and the demodulation. | No |
+| **VSA** | Analyser. It **follows the VSG automatically** — nothing to set — and runs the Bluetooth RF test-spec (RF.TS) transmitter tests on every received packet, with auto RX gain, a dynamic-range indicator, an interference flag and a demodulation table (sync, header, HEC, payload, CRC, packet error rate, bit errors). **ACP sweep** measures every channel across the band. | Yes (or `--sim`) |
+| **VSG** | Generator. BR DH1 packets (27-byte payload, test mode) with only three settings: channel (the RF.TS test channels 0 / 3 / 39 / 75 / 78), payload (AUTO cycles the three test patterns, or one pattern) and TX level — plus the **LOOPBACK** button. | No to view; board + LOOPBACK to transmit |
+| **Sniffer** | Receive-only capture of real Bluetooth around you: BLE advertising (ch 37/38/39) and Classic. Live spectrum, waterfall, device table and packet log. | Yes (or `--sim`) |
 
-All three tabs share a single connection to the board, so switching tabs just retunes the radio.
+### Loopback: VSG -> VSA
+
+Wire **RF A TX/RX -> 20–40 dB attenuator -> RF B RX2**, open the VSA (or VSG) tab and press **LOOPBACK**.
+The board transmits the VSG packets and the VSA analyses its own signal. To keep the measurement clean,
+both LOs are placed 4.25 MHz away from the channel (so the board's own LO leakage falls outside the
+analysis band) and the receiver captures at 16 MS/s, then filters and decimates to 8 MS/s.
+The VSA shows the **dynamic range**: you want at least ~45 dB for a meaningful ACP result — raise the
+TX level if it is lower; the auto RX gain backs off if the ADC clips.
+
+### Built so far: BR DH1, measured to the RF test spec
+
+The first standard is built end to end and checked bit by bit; the others follow once it is validated
+on the board.
+
+| RF.TS test | Measurement | Payload used | Limit |
+|------------|-------------|--------------|-------|
+| TRM/CA/08 | Initial carrier frequency offset (centre of preamble bit 1 → centre of the next bit) | any | \|f0\| ≤ 75 kHz |
+| TRM/CA/09 | Carrier drift, 10-bit blocks from payload bit 2 (DH1) · drift rate | 10101010 | ≤ 25 kHz · ≤ 20 kHz / 50 µs |
+| TRM/CA/07 | Δf1avg (bits 2, 3, 6, 7 of each 8-bit sequence) | 11110000 | 140 – 175 kHz |
+| TRM/CA/07 | Δf2max (99.9 % of bits) · Δf2avg / Δf1avg | 10101010 (+ 11110000) | ≥ 115 kHz · ≥ 0.80 |
+| TRM/CA/05 | 20 dB bandwidth (peak hold, ~10 kHz RBW) | PRBS9 | ≤ 1000 kHz |
+| TRM/CA/06 | Adjacent channel power, every channel (sweep, TX on ch 3 / 39 / 75), up to 3 exceptions | PRBS9 | ≤ −20 / −40 * |
+| info | FSK error RMS (measured − ideal frequency, like an EVM for GFSK) | any | — |
+
+Every test needs at least 10 packets before it gives a verdict. The measurement uses the spec's
+recommended filter and fractional-sample bit timing. **See [`docs/compliance.md`](docs/compliance.md)
+for the full test-by-test review of the specification against this implementation.**
+
+\* The spec limits for ACP are absolute (dBm); the uncalibrated board shows them relative to the carrier,
+i.e. as if the output were 0 dBm.
+
+**Packet format, verified bit-exact** against [libbtbb](https://github.com/greatscottgadgets/libbtbb)
+(the open-source decoder that works on real Bluetooth traffic): GIAC sync word `0x475C58CC73345E72`,
+preamble/trailer polarity, FEC-1/3 header with UAP-seeded HEC (400/400 random headers match), payload
+header LLID/FLOW/LENGTH, and UAP-seeded CRC-16 (400/400 random payloads match). Test mode: no whitening.
+The Simulation still covers BR, EDR 2M (π/4-DQPSK) and EDR 3M (8DPSK); `bt_gen.py` also keeps
+generators for LE 1M/2M, LE Coded and Channel Sounding, ready to be brought into the VSA/VSG next.
 
 ### What it can and cannot do
 
-- ✅ Decode **BLE advertising** packets fully (address, type, name, manufacturer, CRC) — this data is broadcast in the clear.
-- ✅ Detect **Bluetooth Classic** packets and recover the **LAP** (lower address part) from the access code.
-- ✅ Measure your own transmitted packets in loopback and grade them against the spec.
+- ✅ Generate BR DH1 test packets and grade the board's own transmitter in loopback against the RF.TS limits.
+- ✅ Decode every received packet (sync, HEC, CRC) and count packet and bit errors.
+- ✅ Decode **BLE advertising** packets fully in the Sniffer and recover the Classic **LAP**.
 - ❌ **Cannot** read the content of an encrypted Bluetooth connection or a Classic data payload — those are scrambled/encrypted by design, and this project does not attempt to break that.
+- ❌ Not a certified tester: the board is uncalibrated, so absolute power is not measured.
 
 ---
 
 ## Hardware
 
 - Ettus/NI **USRP B210** (AD9361 transceiver, Spartan-6 FPGA).
-- A **USB 3** cable (micro-B) — USB 2 is not enough for the sample rates used.
-- For the **Analyzer** loopback: two SMA cables and a **30–40&nbsp;dB attenuator** between RF&nbsp;A TX/RX and RF&nbsp;B RX2.
+- A **USB 3** cable (Type-B on the board side) — USB 2 is not enough for the sample rates used.
+- For the **VSA / VSG** loopback: two SMA cables and a **30–40&nbsp;dB attenuator** between RF&nbsp;A TX/RX and RF&nbsp;B RX2.
 - For the **Sniffer**: a 2.4&nbsp;GHz antenna on **RF&nbsp;B RX2**.
+
+![B210 connected to a laptop](docs/images/setup.jpg)
 
 ## Software setup
 
@@ -63,8 +101,9 @@ pip install -r requirements.txt
 Then run:
 
 ```bash
-python b210_suite.py          # live, needs the board
-python b210_suite.py --sim    # software-only demo, no board, no transmission
+python b210_suite.py              # live, needs the board
+python b210_suite.py --sim        # software-only demo, no board, no transmission
+python b210_suite.py --sim --selftest   # render every tab to PNG and exit (layout check)
 ```
 
 On Windows, double-click a launcher in [`launchers/`](launchers/) instead
@@ -75,13 +114,20 @@ On Windows, double-click a launcher in [`launchers/`](launchers/) instead
 ## Repository layout
 
 ```
-b210_suite.py            Main app (Walkthrough / Analyzer / Sniffer tabs)
+b210_suite.py            Main app (Simulation / VSA / VSG / Sniffer tabs)
+bt_gen.py                BR DH1 RF.TS test engine + loopback DSP; generators for
+                         LE 1M/2M, LE Coded, Channel Sounding (next steps)
 bt_phy.py                Bluetooth BR/EDR physical layer (build + analyse packets)
 bt_sniff.py              BLE + Classic receive / decode library
 b210_cal.py              Calibration helper (reads b210_cal.json if present)
 
-launchers/               Windows .bat launchers (run + simulation)
-docs/                    Notes and screenshots
+launchers/               Windows .bat launchers (live + simulation)
+docs/manual.md           How the radio works; NF, real-time and calibration limits
+docs/compliance.md       Bluetooth RF test spec vs this implementation, test by test
+docs/overview.md         How the code fits together
+docs/images/             Screenshot and setup photo
+requirements.txt         Python dependencies (UHD via conda)
+LICENSE                  MIT
 ```
 
 See [`docs/overview.md`](docs/overview.md) for how the pieces fit together.

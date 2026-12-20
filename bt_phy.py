@@ -94,14 +94,20 @@ def header_bits(lt_addr, ptype, uap, flow=1, arqn=0, seqn=0):
     return h + hec(h, uap)
 
 
+def _rev8(b):
+    return int("{:08b}".format(b & 0xFF)[::-1], 2)
+
+
 def crc16(bits, uap):
-    reg = (uap & 0xFF) << 8
+    """Payload CRC-16, g(D) = D^16 + D^12 + D^5 + 1, initialised with the UAP.
+    Bit-exact with libbtbb (which decodes real Bluetooth traffic): reflected register seeded with
+    the bit-reversed UAP in the upper byte; the 16 CRC bits go on air LSB of the register first."""
+    reg = (_rev8(uap) << 8) & 0xFF00
     for b in bits:
-        fb = ((reg >> 15) & 1) ^ b
-        reg = (reg << 1) & 0xFFFF
-        if fb:
-            reg ^= 0x1021                  # D^16 + D^12 + D^5 + 1
-    return int_to_bits(reg, 16)[::-1]
+        reg = (reg >> 1) | ((((reg & 1) ^ (int(b) & 1))) << 15)
+        reg ^= (reg & 0x8000) >> 5
+        reg ^= (reg & 0x8000) >> 12
+    return [(reg >> i) & 1 for i in range(16)]
 
 
 def prbs9(n, seed=0x1FF):
@@ -284,7 +290,7 @@ def analyse_burst(x, lap=LAP_DEFAULT, uap=UAP_DEFAULT, k_hint=None):
     t0 = int(np.argmax(c))
     acb = access_code_bits(lap)
     centres = t0 + np.arange(len(acb)) * SPS + SPS // 2
-    if centres[-1] + 54 * 3 * SPS >= len(f):
+    if centres[-1] + (54 + 8) * SPS >= len(f):          # need at least header + payload header
         return r
     fa = f[centres]
     off = float(np.mean(fa))                                        # access code is ~balanced

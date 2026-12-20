@@ -3,6 +3,12 @@ numpy
 scipy
 matplotlib
 
+# Audio output for the FM / airband receiver and the explorer
+sounddevice
+
+# Optional: airband speech-to-text (large download; only needed for usrp_fm_radio transcription)
+# openai-whisper
+
 # NOTE: UHD (the USRP driver + its Python bindings) is NOT on PyPI in a usable form.
 # Install it with conda-forge, which also provides the FPGA/firmware images:
 #     conda create -n uhd -c conda-forge python=3.11 uhd

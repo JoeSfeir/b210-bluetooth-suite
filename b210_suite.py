@@ -1,18 +1,25 @@
 r"""
-B210 Bluetooth Suite - one window, three tabs sharing a single board:
+B210 Bluetooth VSA / VSG Suite - one window, four tabs sharing a single board.
 
-  Walkthrough : step one packet through every block (slow motion). No board needed.
-  Analyzer    : loopback BR/EDR analyzer with PASS/FAIL (live with the board, or demo with --sim).
-  Sniffer     : receive-only capture of real Bluetooth around you (BLE advertising / Classic).
+  Simulation : step one packet through every block of the radio (slow motion). No board needed.
+               Changing the standard (BR / EDR) or the payload pattern rebuilds every step.
+  VSA        : Vector Signal Analyser. Follows the VSG automatically (no settings to match) and runs
+               the Bluetooth RF test-spec (RF.TS) transmitter tests on every received packet:
+               ICFT, carrier drift + drift rate, Df1avg / Df2max / ratio, 20 dB bandwidth, ACP,
+               plus a demodulation table (sync, HEC, CRC, payload, bit errors). Auto RX gain.
+  VSG        : Vector Signal Generator. BR DH1 (27-byte payload, test mode) - channel, payload
+               pattern (AUTO cycles the three RF.TS test patterns) and TX level. LOOPBACK button.
+  Sniffer    : receive-only capture of real Bluetooth around you (BLE advertising / Classic).
 
-    ANALYZER CABLE:  RF A TX/RX -> 30-40 dB attenuator -> RF B RX2   (NEVER without the attenuator)
-    SNIFFER / everything RX:  antenna on RF B RX2.  The board only ever transmits in the Analyzer
-    tab, and only when you tick TX ON.
+  The first fully-built setting is BR DH1; EDR and LE are added once it is validated on the board.
 
-Run (Anaconda Prompt):
-    conda activate uhd
-    cd %USERPROFILE%\Downloads
-    python b210_suite.py              (add --sim for a software-only demo, no board, no transmission)
+    LOOPBACK:  RF A TX/RX -> 20-40 dB attenuator -> RF B RX2   (NEVER without the attenuator)
+    The board transmits only while LOOPBACK is ON and the VSA or VSG tab is open.
+
+Run (Anaconda Prompt):   double-click launchers\b210_suite_run.bat   (or _SIMULATION.bat)
+    python b210_suite.py                    live, needs the board
+    python b210_suite.py --sim              software-only demo: no board, no transmission
+    python b210_suite.py --sim --selftest   render every tab to PNG and exit (layout check)
 """
 import os
 import sys
@@ -20,13 +27,22 @@ import time
 import textwrap
 import threading
 import numpy as np
+import matplotlib
+
+SIM = "--sim" in sys.argv
+SELFTEST = "--selftest" in sys.argv
+if SELFTEST:
+    matplotlib.use("Agg")
+    SIM = True
+
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider, RadioButtons, CheckButtons, Button
 from matplotlib.patches import FancyBboxPatch, Rectangle, Circle
+from scipy import signal as sps
 import bt_phy as bp
 import bt_sniff as bs
+import bt_gen as bg
 
-SIM = "--sim" in sys.argv
 if not SIM:
     import uhd
 try:
@@ -37,12 +53,13 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 SNAP = os.path.join(HERE, "b210_suite.png")
 
-# ---- theme ----
-FIG_BG, PANEL, INK, SUBINK = "#e9edf2", "#ffffff", "#17222e", "#5b6b7b"
-HEAD_BG, ACCENT, LOGO = "#102a43", "#1f6feb", "#8fdbff"
-PASS_C, FAIL_C, IDLE_C, MASK_C = "#1a7f37", "#c0392b", "#8a94a6", "#d64545"
-GRID = "#d4dbe3"
-TAB_ON, TAB_OFF = "#1f6feb", "#c7d2de"
+# ---- dark instrument theme ----
+FIG_BG, PANEL, PANEL_E = "#04070c", "#0a1119", "#1c2d3f"
+INK, SUBINK = "#dbe7f3", "#8097ad"
+HEAD_BG, ACCENT, ACCENT2, LOGO = "#071320", "#1fb6ff", "#ffb027", "#7fe3ff"
+PASS_C, FAIL_C, IDLE_C, MASK_C = "#1ed47f", "#ff5c5c", "#51627a", "#ff5370"
+GRID, GLOW = "#13202c", "#0d2b3f"
+TAB_ON, TAB_OFF = "#1fb6ff", "#101d2a"
 
 RATE = bp.FS
 LO_OFF = 2e6
@@ -62,6 +79,7 @@ class Radio:
         self.lock = threading.Lock()
         self.tx = None
         self.tmd = uhd.types.TXMetadata()
+        self.tx_cur = (None, None)
 
     def _ensure_rx(self, rate, freq, lo_off, gain):
         if self.rx is None:
@@ -102,9 +120,24 @@ class Radio:
             self.tx = self.usrp.get_tx_stream(st)
         return self.tx
 
-    def set_tx(self, freq, gain):
-        self.usrp.set_tx_freq(uhd.types.TuneRequest(corrected(freq), LO_OFF), 0)
-        self.usrp.set_tx_gain(gain, 0)
+    # ---- loopback: LO placed 4.25 MHz away so the board's own LO leakage is out of band ----
+    def set_tx_lb(self, freq, gain):
+        if self.tx_cur[0] != freq:
+            self.usrp.set_tx_rate(RATE, 0)
+            try:
+                self.usrp.set_tx_bandwidth(20e6, 0)
+            except Exception:
+                pass
+            self.usrp.set_tx_freq(uhd.types.TuneRequest(corrected(freq), bg.LB_LO_OFF), 0)
+        if self.tx_cur[1] != gain:
+            self.usrp.set_tx_gain(gain, 0)
+        self.tx_cur = (freq, gain)
+
+    def capture_lb(self, freq, gain, n8, lo_sign=1):
+        """RX at 16 MS/s with the LO 4.25 MHz above (lo_sign=+1) or below (-1), then decimate to
+        8 MS/s - the board's own LO leakage is filtered out."""
+        x16 = self.capture(bg.LB_RX_RATE, freq, lo_sign * bg.LB_LO_OFF, gain, 2 * n8)
+        return bg.lb_decimate(x16)
 
 
 radio = None if SIM else Radio()
@@ -113,9 +146,10 @@ active = "wk"
 
 
 # ================================================================== figure + header + tabs
-plt.rcParams["figure.facecolor"] = FIG_BG
-fig = plt.figure(figsize=(14, 8))
-fig.canvas.manager.set_window_title("B210 Bluetooth Suite" + (" - SIMULATION" if SIM else ""))
+plt.rcParams.update({"figure.facecolor": FIG_BG, "savefig.facecolor": FIG_BG,
+                     "text.color": INK, "axes.edgecolor": PANEL_E, "font.size": 9})
+fig = plt.figure(figsize=(15, 8.2))
+fig.canvas.manager.set_window_title("B210 Bluetooth VSA / VSG Suite" + (" - SIMULATION" if SIM else ""))
 
 
 def maximize_window():
@@ -123,55 +157,82 @@ def maximize_window():
         mng = fig.canvas.manager
         win = getattr(mng, "window", None)
         if win is not None and hasattr(win, "showMaximized"):
-            win.showMaximized()                       # Qt backends
+            win.showMaximized()
             return
         if win is not None and hasattr(win, "state"):
-            win.state("zoomed")                        # Tk backend
+            win.state("zoomed")
             return
         mng.full_screen_toggle()
     except Exception:
         pass
 
-axh = fig.add_axes([0, 0.95, 1, 0.05]); axh.axis("off"); axh.set_xlim(0, 100); axh.set_ylim(0, 1)
+
+axh = fig.add_axes([0, 0.945, 1, 0.055]); axh.axis("off"); axh.set_xlim(0, 100); axh.set_ylim(0, 1)
 axh.add_patch(Rectangle((0, 0), 100, 1, fc=HEAD_BG, ec="none"))
-axh.text(1.2, 0.58, "B210", color=LOGO, fontsize=15, weight="bold", va="center")
-axh.text(6.4, 0.6, "Bluetooth Suite", color="white", fontsize=14, weight="bold", va="center")
-axh.text(6.4, 0.2, "USRP B210  ·  " + ("SIMULATION · no board" if SIM else "live"),
-         color="#9fb6d4", fontsize=8.5, va="center")
-status_box = FancyBboxPatch((80, 0.2), 18, 0.6, boxstyle="round,pad=0.3,rounding_size=0.2",
-                            fc=IDLE_C, ec="white", lw=1.2, mutation_aspect=0.09)
+axh.add_patch(Rectangle((0, 0), 100, 0.04, fc=ACCENT, ec="none"))
+axh.text(1.1, 0.62, "B210", color=LOGO, fontsize=16, weight="bold", va="center")
+axh.text(6.2, 0.64, "Bluetooth VSA / VSG", color="white", fontsize=14, weight="bold", va="center")
+axh.text(6.2, 0.24, "USRP B210  ·  " + ("SIMULATION - no board, no transmission" if SIM else "live"),
+         color="#6fa8d8", fontsize=8.5, va="center")
+mode_txt = axh.text(62, 0.5, "", color=LOGO, fontsize=9.5, va="center", ha="right", family="monospace")
+status_box = FancyBboxPatch((82, 0.22), 16.5, 0.56, boxstyle="round,pad=0.3,rounding_size=0.2",
+                            fc=IDLE_C, ec="white", lw=1.0, mutation_aspect=0.09)
 axh.add_patch(status_box)
-status_txt = axh.text(89, 0.5, "", color="white", fontsize=12, weight="bold", ha="center", va="center")
+status_txt = axh.text(90.25, 0.5, "", color="white", fontsize=12, weight="bold", ha="center", va="center")
 
 
 def set_status(text, color):
-    status_txt.set_text(text)
-    status_box.set_facecolor(color)
+    status_txt.set_text(text); status_box.set_facecolor(color)
 
 
-TABS = [("wk", "  Walkthrough  "), ("an", "  Analyzer  "), ("sn", "  Sniffer  ")]
+TABS = [("wk", " Simulation "), ("an", " VSA "), ("vg", " VSG "), ("sn", " Sniffer ")]
 tab_btns = {}
 for i, (key, label) in enumerate(TABS):
-    axb = fig.add_axes([0.012 + i * 0.13, 0.905, 0.125, 0.035])
-    b = Button(axb, label, color=TAB_OFF, hovercolor="#aec3e6")
-    b.label.set_fontsize(10.5); b.label.set_weight("bold")
+    axb = fig.add_axes([0.012 + i * 0.125, 0.9, 0.12, 0.034])
+    b = Button(axb, label, color=TAB_OFF, hovercolor="#15344a")
+    b.label.set_fontsize(10.5); b.label.set_weight("bold"); b.label.set_color(INK)
+    for s in axb.spines.values():
+        s.set_edgecolor(PANEL_E)
     tab_btns[key] = b
+
+
+# ---- dark styling helpers ----
+def dark_ax(ax):
+    ax.set_facecolor(PANEL)
+    for s in ax.spines.values():
+        s.set_edgecolor(PANEL_E)
+    ax.tick_params(colors=SUBINK, labelsize=8)
+    ax.xaxis.label.set_color(SUBINK); ax.yaxis.label.set_color(SUBINK)
+    return ax
 
 
 def grid(ax, xl, yl, fs=8.5):
     ax.set_xlabel(xl, fontsize=fs); ax.set_ylabel(yl, fontsize=fs)
-    ax.grid(alpha=0.5, color=GRID); ax.tick_params(labelsize=8)
+    ax.grid(alpha=0.4, color=GRID, lw=0.7); dark_ax(ax)
 
 
 def panel_axes(rect, fc=PANEL):
-    a = fig.add_axes(rect)
-    a.set_facecolor(fc)
+    a = fig.add_axes(rect); a.set_facecolor(fc)
     for s in a.spines.values():
-        s.set_edgecolor(GRID)
+        s.set_edgecolor(PANEL_E)
+    a.tick_params(colors=SUBINK, labelsize=8)
     return a
 
 
-# ---- shared block-diagram builders ----
+def pane_title(ax, text):
+    ax.set_title(text, fontsize=9, color=LOGO, loc="left", weight="bold", pad=4)
+
+
+def trace(ax, x, y, color=ACCENT, lw=1.2, **kw):
+    """Plot a line with a soft electric-blue glow underneath."""
+    ax.plot(x, y, color=color, lw=lw + 2.2, alpha=0.12, solid_capstyle="round", **{k: v for k, v in kw.items() if k != "label"})
+    return ax.plot(x, y, color=color, lw=lw, solid_capstyle="round", **kw)
+
+
+# ---- shared block-diagram builders (dark) ----
+BOX_FC, BOX_EC, ARR = "#0e1a26", "#2a4258", "#4d6c86"
+
+
 def loopback_diagram(axd):
     axd.axis("off"); axd.set_xlim(0, 100); axd.set_ylim(0, 40)
     TOP, BOT, BH, BW = 24, 3, 11, 8.5
@@ -183,44 +244,43 @@ def loopback_diagram(axd):
            ("demod", 11, "PC: demod\n+ decode"), ("meas", 1, "PC: DEVM,\noffset, ...")]
     xof = {k: x for k, x, _ in TXB + RXB}
 
-    def grp(keys, label, color, fc):
+    def grp(keys, label, color):
         xs = [xof[k] for k in keys]
         x0, x1 = min(xs) - 0.7, max(xs) + BW + 0.7
-        axd.add_patch(Rectangle((x0, BOT - 1.6), x1 - x0, TOP + BH + 3.5, fill=True, fc=fc, ec=color,
-                                ls=(0, (5, 3)), lw=1.3, zorder=0.5))
+        axd.add_patch(Rectangle((x0, BOT - 1.6), x1 - x0, TOP + BH + 3.5, fill=True, fc=GLOW, ec=color,
+                                ls=(0, (5, 3)), lw=1.2, zorder=0.5, alpha=0.5))
         axd.text((x0 + x1) / 2, TOP + BH + 1.7, label, ha="center", va="bottom", color=color,
                  fontsize=9, weight="bold", zorder=0.6)
 
-    grp(["duc", "ddc"], "FPGA", "#2ca02c", "#eaf6ea")
-    grp(["dac", "txmix", "pa", "adc", "rxmix", "lna"], "AD9361 RF transceiver", "#1f77b4", "#e9f2fb")
+    grp(["duc", "ddc"], "FPGA", "#2ee08a")
+    grp(["dac", "txmix", "pa", "adc", "rxmix", "lna"], "AD9361 RF transceiver", ACCENT)
     boxes, vals = {}, {}
     for row, y in ((TXB, TOP), (RXB, BOT)):
         for k, x, lab in row:
-            b = FancyBboxPatch((x, y), BW, BH, boxstyle="round,pad=0.3", fc="white", ec="#30424f",
+            b = FancyBboxPatch((x, y), BW, BH, boxstyle="round,pad=0.3", fc=BOX_FC, ec=BOX_EC,
                                lw=1.1, zorder=2)
             axd.add_patch(b)
             axd.text(x + BW / 2, y + BH - 0.7, lab, ha="center", va="top", fontsize=8, weight="bold",
                      color=INK, zorder=3)
             vals[k] = axd.text(x + BW / 2, y + 0.6, "", ha="center", va="bottom", fontsize=7.5,
-                               color="#b22222", zorder=3)
+                               color=ACCENT2, zorder=3)
             boxes[k] = [b, 0.0]
     for row, y, d in ((TXB, TOP, 1), (RXB, BOT, -1)):
         for (a, xa, _), (b, xb, _) in zip(row[:-1], row[1:]):
             s_, e_ = (xa + BW + 0.4, xb - 0.4) if d == 1 else (xa - 0.4, xb + BW + 0.4)
             axd.annotate("", xy=(e_, y + BH / 2), xytext=(s_, y + BH / 2),
-                         arrowprops=dict(arrowstyle="->", lw=1.2, color="#30424f"), zorder=1.5)
-    cab = FancyBboxPatch((86, 9), 12.5, 20, boxstyle="round,pad=0.3", fc="#fff2e0", ec="#d2691e",
+                         arrowprops=dict(arrowstyle="->", lw=1.2, color=ARR), zorder=1.5)
+    cab = FancyBboxPatch((86, 9), 12.5, 20, boxstyle="round,pad=0.3", fc="#2a1c0c", ec="#d2691e",
                          lw=1.5, zorder=2)
     axd.add_patch(cab)
     axd.text(92.25, 27, "SMA cable +\n30-40 dB\nattenuator", ha="center", va="top", fontsize=8.5,
-             weight="bold", color="#8b4513", zorder=3)
-    vals["cable"] = axd.text(92.25, 10, "", ha="center", va="bottom", fontsize=7.5, color="#b22222",
-                             zorder=3)
+             weight="bold", color="#f0a860", zorder=3)
+    vals["cable"] = axd.text(92.25, 10, "", ha="center", va="bottom", fontsize=7.5, color=ACCENT2, zorder=3)
     boxes["cable"] = [cab, 0.0]
     axd.annotate("", xy=(86, TOP + BH / 2), xytext=(83, TOP + BH / 2),
-                 arrowprops=dict(arrowstyle="->", lw=1.2, color="#30424f"), zorder=1.5)
+                 arrowprops=dict(arrowstyle="->", lw=1.2, color=ARR), zorder=1.5)
     axd.annotate("", xy=(83, BOT + BH / 2), xytext=(86, BOT + BH / 2),
-                 arrowprops=dict(arrowstyle="->", lw=1.2, color="#30424f"), zorder=1.5)
+                 arrowprops=dict(arrowstyle="->", lw=1.2, color=ARR), zorder=1.5)
     return boxes, vals
 
 
@@ -232,14 +292,14 @@ def sniffer_diagram(axd):
     boxes, vals = {}, {}
     for i, (k, lab) in enumerate(chain):
         x0 = 1 + i * 9.9
-        b = FancyBboxPatch((x0, 1), 8.2, 8, boxstyle="round,pad=0.2", fc="white", ec="#30424f", lw=1.1)
+        b = FancyBboxPatch((x0, 1), 8.2, 8, boxstyle="round,pad=0.2", fc=BOX_FC, ec=BOX_EC, lw=1.1)
         axd.add_patch(b)
         axd.text(x0 + 4.1, 8.4, lab, ha="center", va="top", fontsize=8, weight="bold", color=INK)
-        vals[k] = axd.text(x0 + 4.1, 1.5, "", ha="center", va="bottom", fontsize=7.5, color="#b22222")
+        vals[k] = axd.text(x0 + 4.1, 1.5, "", ha="center", va="bottom", fontsize=7.5, color=ACCENT2)
         boxes[k] = [b, 0.0]
         if i:
             axd.annotate("", xy=(x0 - 0.2, 5), xytext=(x0 - 1.5, 5),
-                         arrowprops=dict(arrowstyle="->", color="#30424f"))
+                         arrowprops=dict(arrowstyle="->", color=ARR))
     return boxes, vals
 
 
@@ -253,285 +313,578 @@ def spec_db(sig):
 
 
 PANELS = {}
-
-
-# ================================================================== ANALYZER + WALKTHROUGH share state
-AS = {"ch": 39, "mode": list(bp.MODES)[0], "pattern": "PRBS9", "txg": 40.0, "rxg": 30.0,
-      "tx_on": False, "rebuild": True, "retune": True}
-
-
-def a_freq():
-    return 2402e6 + AS["ch"] * 1e6
-
-
-# ---- TX thread (only streams while Analyzer tab active and TX ON) ----
-def tx_thread():
-    buf = None
-    streaming = False
-    tx = radio.tx_stream()
-    md = radio.tmd
-    while running:
-        if active != "an" or not AS["tx_on"]:
-            if streaming:
-                md.end_of_burst = True
-                tx.send(np.zeros((1, 100), np.complex64), md)
-                streaming = False
-            time.sleep(0.05)
-            continue
-        if AS["rebuild"] or buf is None:
-            b, _ = bp.build_tx_buffer(AS["mode"], AS["pattern"], n_packets=40)
-            buf = b.reshape(1, -1)
-            AS["rebuild"] = False
-        md.start_of_burst = not streaming
-        md.end_of_burst = False
-        md.has_time_spec = False
-        tx.send(buf, md)
-        streaming = True
-
-
-SIMC = {"key": None, "buf": None, "pos": 0, "t": 0.0}
 rng = np.random.default_rng()
 
 
-def a_capture_sim(n):
-    key = (AS["mode"], AS["pattern"])
-    if SIMC["key"] != key:
-        SIMC["buf"], _ = bp.build_tx_buffer(AS["mode"], AS["pattern"], n_packets=40)
-        SIMC["key"], SIMC["pos"] = key, 0
-    b = SIMC["buf"]
-    idx = (SIMC["pos"] + np.arange(n)) % len(b)
-    SIMC["pos"] += n
-    x = b[idx] if AS["tx_on"] else np.zeros(n, np.complex64)
-    SIMC["t"] += n / RATE
-    off = 14e3 + 1.5e3 * np.sin(SIMC["t"] / 7)
-    pn = np.cumsum(rng.standard_normal(n)) * 0.0015
-    x = x * np.exp(1j * (2 * np.pi * off * np.arange(n) / RATE + pn))
-    x = x.real * 1.03 + 1j * (x.imag * 0.97 + 0.03 * x.real)
-    g = 10 ** ((AS["txg"] - 40 + AS["rxg"] - 30) / 20)
-    noise = 10 ** ((AS["rxg"] - 30) / 20) * 0.004 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
-    y = x * g * 0.5 + noise
-    y = np.clip(y.real, -1, 1) + 1j * np.clip(y.imag, -1, 1)
-    return y.astype(np.complex64)
+
+# ================================================================== widget styling helpers
+def _style_radio(r, ax):
+    ax.set_facecolor(PANEL)
+    for s in ax.spines.values():
+        s.set_edgecolor(PANEL_E)
+    for lab in r.labels:
+        lab.set_color(INK); lab.set_fontsize(8.4)
+    # marker dots: light edge so they are visible on the dark panel
+    for c in getattr(r, "circles", []):
+        try:
+            c.set_edgecolor(INK); c.set_facecolor(PANEL)
+        except Exception:
+            pass
+    try:                       # mpl 3.7+: markers live in a scatter collection
+        r._buttons.set_edgecolor(INK)
+    except Exception:
+        pass
 
 
-def a_capture(n):
-    if SIM:
-        return a_capture_sim(n)
-    return radio.capture(RATE, a_freq(), LO_OFF, AS["rxg"], n)
+def _style_button(b, fc=TAB_OFF, hover="#15344a", label=INK):
+    """Buttons reset their own facecolor on mouse motion, so set b.color, not just the axes."""
+    b.color = fc; b.hovercolor = hover
+    b.ax.set_facecolor(fc)
+    b.label.set_color(label); b.label.set_weight("bold")
+    for s in b.ax.spines.values():
+        s.set_edgecolor(PANEL_E)
 
 
-# ---------- Analyzer panel ----------
-def build_analyzer():
-    P = {"axes": []}
-    axd = panel_axes([0.012, 0.6, 0.976, 0.30]); P["axes"].append(axd)
-    boxes, vals = loopback_diagram(axd)
-    P["boxes"], P["vals"] = boxes, vals
+def _style_slider(s):
+    s.label.set_color(INK); s.label.set_fontsize(8)
+    s.valtext.set_color(LOGO); s.valtext.set_fontsize(8)
+    s.poly.set_color(ACCENT)
+    s.ax.set_facecolor("#0c1722")
+    for sp in s.ax.spines.values():
+        sp.set_edgecolor(PANEL_E)
 
-    axs = panel_axes([0.055, 0.35, 0.40, 0.205]); P["axes"].append(axs)
-    sline, = axs.plot([], [], lw=1.1, color=ACCENT)
-    axs.set_xlim(-4, 4); axs.set_ylim(-70, 5); grid(axs, "Offset from channel centre (MHz)", "dBc")
-    axs.axvspan(-0.5, 0.5, color="#eef4ff", zorder=0)
-    for m in (-0.5, 0.5):
-        axs.axvline(m, color=MASK_C, lw=1.0, ls="--")
-    for xm, yl in ((2, -20), (3, -40)):
+
+def _style_check(c):
+    for lab in c.labels:
+        lab.set_color("#ff9a9a"); lab.set_fontsize(8.2)
+    c.ax.set_facecolor("#2a0f10")
+    for sp in c.ax.spines.values():
+        sp.set_edgecolor("#5a2024")
+
+
+
+# ================================================================== instrument drawing helpers
+def readout(ax, title, rows, verdict=None, fs=7.5, row_h=0.066, top=0.80):
+    """Measurement table. rows: (name, value, limit, ok) with ok True / False / None (info)."""
+    ax.clear(); ax.axis("off"); ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    ax.add_patch(Rectangle((0, 0), 1, 1, fc="#070e16", ec=PANEL_E, lw=1.0, transform=ax.transAxes))
+    ax.text(0.03, 0.955, title, fontsize=9.3, weight="bold", color=LOGO, va="top")
+    COLX = (0.03, 0.47, 0.71, 0.985)
+    for t, x, ha in zip(("", "RESULT", "LIMIT", ""), COLX, ("left", "left", "left", "right")):
+        ax.text(x, top + 0.07, t, family="monospace", fontsize=7.0, weight="bold", color=SUBINK, va="top", ha=ha)
+    for i, (nm, val, lim, ok) in enumerate(rows):
+        y = top - i * row_h
+        ax.text(COLX[0], y, nm, family="monospace", fontsize=fs, color=INK, va="top")
+        ax.text(COLX[1], y, val, family="monospace", fontsize=fs, color=INK if ok is not None else SUBINK, va="top")
+        ax.text(COLX[2], y, lim, family="monospace", fontsize=fs - 0.4, color=SUBINK, va="top")
+        if ok is True or ok is False:
+            ax.text(COLX[3], y, "PASS" if ok else "FAIL", family="monospace", fontsize=fs + 0.2, weight="bold",
+                    color=PASS_C if ok else FAIL_C, va="top", ha="right")
+    if verdict:
+        vtxt, vcol = verdict
+        ax.add_patch(FancyBboxPatch((0.03, 0.02), 0.94, 0.075, boxstyle="round,pad=0.01", fc=vcol, ec="none",
+                                    transform=ax.transAxes))
+        ax.text(0.5, 0.058, vtxt, ha="center", va="center", fontsize=10.5, weight="bold", color="white")
+
+
+# on-air fields of a BR DH1 packet (bits = microseconds)
+BR_FIELDS = [("Access code", 72, "#103a24"), ("Header x3", 54, "#3a2c0e"), ("PL hdr", 8, "#2c1844"),
+             ("Payload 27 B", 216, "#0c2c44"), ("CRC", 16, "#3c1418")]
+
+
+def shade_fields(ax, t_off=0.0, alpha=0.55, label=True, ytxt=None, w=(0, 366)):
+    x = t_off
+    for name, nb, col in BR_FIELDS:
+        ax.axvspan(x, x + nb, color=col, alpha=alpha, lw=0, zorder=0)
+        xa, xb = max(x, w[0]), min(x + nb, w[1])                  # label the visible part of the field
+        if label and ytxt is not None and xb - xa > 4:
+            ax.text((xa + xb) / 2, ytxt, name, ha="center", va="top", fontsize=7, color=SUBINK)
+        x += nb
+
+
+def draw_psd(ax, title, pk_lin, show_bw=True, acp_vals=None, av_lin=None, intf=()):
+    ax.clear(); dark_ax(ax)
+    f = bg._FAX / 1e6
+    ref = 10 * np.log10(pk_lin.max() + 1e-30)
+    pdb = 10 * np.log10(pk_lin + 1e-30) - ref
+    ax.axvspan(-0.5, 0.5, color="#0d2b3f", alpha=0.7, lw=0)
+    for m, c in ((2, "#3a1d28"), (3, "#2a1520")):
         for s in (-1, 1):
-            axs.plot([s * xm - 0.5, s * xm + 0.5], [yl, yl], color=MASK_C, lw=1.2, ls="--")
+            ax.axvspan(s * m - 0.5, s * m + 0.5, color=c, alpha=0.6, lw=0)
+    if av_lin is not None:
+        adb = 10 * np.log10(av_lin + 1e-30) - 10 * np.log10(av_lin.max() + 1e-30)
+        ax.plot(f, adb, color="#4f7fa0", lw=0.9, label="average")
+    trace(ax, f, pdb, ACCENT, lw=1.0, label="peak hold")
+    if av_lin is not None:
+        ax.legend(loc="upper left", fontsize=7, facecolor=PANEL, edgecolor=PANEL_E, labelcolor=INK)
+    for m in intf:
+        ax.text(m, -3, "!", color=ACCENT2, fontsize=14, weight="bold", ha="center", va="top")
+    if intf:
+        ax.text(0.99, 0.02, "! intermittent signal in peak hold, not from the VSG\n  (2.4 GHz traffic nearby) - "
+                "try another channel", transform=ax.transAxes, ha="right", va="bottom", fontsize=7, color=ACCENT2)
+    if show_bw:
+        bw, fl, fh = bg.bw20(pk_lin)
+        ax.axhline(-20, color=MASK_C, ls="--", lw=0.8)
+        for v in (fl, fh):
+            ax.axvline(v / 1e6, color=MASK_C, ls=":", lw=0.9)
+        ax.text(0, -17, f"20 dB BW {bw:.0f} kHz", color=MASK_C, fontsize=7.5, ha="center")
+    if acp_vals:
+        for m in (2, 3):
+            ax.text(m, -10, f"ACP\n{acp_vals[m]:.0f} dBc", color="#ff9fb0", fontsize=7, ha="center", va="top")
+    ax.set_xlim(-4, 4); ax.set_ylim(-80, 5)
+    grid(ax, "offset from channel centre (MHz)", "dB (rel. peak)"); pane_title(ax, title)
 
-    axc = panel_axes([0.50, 0.35, 0.17, 0.205]); P["axes"].append(axc)
-    axc.add_patch(Circle((0, 0), 1.0, fill=False, ec=GRID, lw=1.0))
-    cpts = axc.scatter([], [], s=5, color=ACCENT)
-    axc.set_xlim(-1.6, 1.6); axc.set_ylim(-1.6, 1.6); axc.set_aspect("equal")
-    grid(axc, "I", "Q"); axc.set_title("Constellation (EDR)", fontsize=8.5, color=INK)
-    devm_txt = axc.text(-1.5, 1.42, "", fontsize=8, color=INK, va="top")
 
-    axr = fig.add_axes([0.70, 0.33, 0.285, 0.235]); axr.axis("off"); axr.set_xlim(0, 1); axr.set_ylim(0, 1)
-    P["axes"].append(axr)
-    axr.text(0, 0.99, "MEASUREMENTS", fontsize=9.5, weight="bold", color=INK, va="top")
-    COLX = (0.0, 0.52, 0.74, 0.99)
-    for j, t in zip(range(4), ("", "RESULT", "LIMIT", "")):
-        axr.text(COLX[j], 0.86, t, family="monospace", fontsize=7.5, weight="bold", color=SUBINK,
-                 va="top", ha="right" if j == 3 else "left")
-    rowslots = []
-    for i in range(8):
-        y = 0.78 - i * 0.097
-        objs = [axr.text(COLX[j], y, "", family="monospace", fontsize=8, color=INK, va="top",
-                         ha="right" if j == 3 else "left") for j in range(4)]
-        rowslots.append(objs)
+# ================================================================== loopback + shared state
+LB = {"on": bool(SIM)}                       # SIM: emulated loopback on by default; live: OFF
+VG = {"ch_i": bg.BR_DEFAULT_CH, "mode": bg.BR_PAYLOAD_MODES[0], "txg": 60.0}
+SWEEP = {"run": False, "view": "spectrum"}
+VA = {"rxg": 40.0, "auto": True, "peak": None, "dr": None, "clip": False}
+STATS = bg.BRStats()
+LB_BUTTONS = []
 
-    axk = fig.add_axes([0.055, 0.03, 0.37, 0.26]); axk.axis("off"); P["axes"].append(axk)
-    count_txt = axk.text(0, 1, "", va="top", family="monospace", fontsize=9, color=INK)
-    axi = fig.add_axes([0.45, 0.03, 0.22, 0.26]); axi.axis("off"); P["axes"].append(axi)
-    info = axi.text(0, 1, "", va="top", fontsize=9, wrap=True,
-                    bbox=dict(boxstyle="round", fc="#fff8c4", ec="#d4b000"))
 
-    lab4 = fig.text(0.715, 0.315, "Receive-only until TX ON; never transmit without the attenuator.",
-                    fontsize=7.6, color="#a00000"); P.setdefault("texts", []).append(lab4)
-    lab1 = fig.text(0.715, 0.292, "CONTROL", fontsize=10.5, weight="bold", color=INK); P["texts"].append(lab1)
-    axch = fig.add_axes([0.775, 0.263, 0.19, 0.022]); s_ch = Slider(axch, "BT channel", 0, 78, valinit=AS["ch"], valstep=1)
-    axtx = fig.add_axes([0.775, 0.230, 0.19, 0.022]); s_tx = Slider(axtx, "TX gain (dB)", 0, 89.75, valinit=AS["txg"])
-    axrx = fig.add_axes([0.775, 0.197, 0.19, 0.022]); s_rx = Slider(axrx, "RX gain (dB)", 0, 76, valinit=AS["rxg"])
-    lab2 = fig.text(0.715, 0.173, "Mode", fontsize=9, color=INK); P["texts"].append(lab2)
-    axmode = fig.add_axes([0.715, 0.098, 0.185, 0.072], facecolor=PANEL); r_mode = RadioButtons(axmode, list(bp.MODES), active=0)
-    lab3 = fig.text(0.908, 0.173, "Pattern", fontsize=9, color=INK); P["texts"].append(lab3)
-    axpat = fig.add_axes([0.905, 0.098, 0.08, 0.072], facecolor=PANEL); r_pat = RadioButtons(axpat, bp.PATTERNS, active=0)
-    axton = fig.add_axes([0.715, 0.042, 0.27, 0.05], facecolor="#ffecec"); c_tx = CheckButtons(axton, ["TX ON  (attenuator connected!)"], [False])
-    P["axes"] += [axch, axtx, axrx, axmode, axpat, axton]
-    P["widgets"] = [s_ch, s_tx, s_rx, r_mode, r_pat, c_tx]
-    P["widget_axes"] = [axch, axtx, axrx, axmode, axpat, axton]
+def vg_freq():
+    return 2402e6 + bg.BR_CHANNELS[VG["ch_i"]][1] * 1e6
 
-    def changed(what):
-        if what in ("ch", "txg", "rxg"):
-            AS["retune"] = True
-        if what in ("mode", "pattern"):
-            AS["rebuild"] = True
 
-    s_ch.on_changed(lambda v: (AS.update(ch=int(v)), changed("ch")))
-    s_tx.on_changed(lambda v: (AS.update(txg=v), changed("txg")))
-    s_rx.on_changed(lambda v: (AS.update(rxg=v), changed("rxg")))
-    r_mode.on_clicked(lambda l: (AS.update(mode=l), changed("mode")))
-    r_pat.on_clicked(lambda l: (AS.update(pattern=l), changed("pattern")))
+def vg_cfg_text():
+    name = bg.BR_CHANNELS[VG["ch_i"]][0].split()
+    return f"BR DH1 · ch {bg.BR_CHANNELS[VG['ch_i']][1]} ({vg_freq()/1e6:.0f} MHz) · {VG['mode'].split()[0]}"
 
-    def on_txon(_):
-        AS["tx_on"] = not AS["tx_on"]
-    c_tx.on_clicked(on_txon)
 
-    def build_rows(k, meas):
-        r = []
-
-        def row(name, v, limit, test, unit="kHz", fmt="{:+.1f}"):
-            if v is None or not np.isfinite(v):
-                r.append((name, "   -   ", limit, "--", IDLE_C))
-            else:
-                ok = test(v)
-                r.append((name, f"{fmt.format(v)} {unit}", limit, "PASS" if ok else "FAIL",
-                          PASS_C if ok else FAIL_C))
-        row("Carrier offset (ICFT)", meas["icft"], "|f| ≤ 75", lambda v: abs(v) <= 75)
-        row("Carrier drift", meas["drift"], "|f| ≤ 25", lambda v: abs(v) <= 25)
-        if k == 1:
-            row("Δf1 avg deviation", meas["dev_avg"], "140 - 175", lambda v: 140 <= v <= 175)
-            row("Δf2 max (99.9%)", meas["dev_max"], "≥ 115", lambda v: v >= 115)
-            row("20 dB bandwidth", meas["bw"], "≤ 1000", lambda v: v <= 1000)
-            row("ACP ±2 MHz (rel.)", meas["ac2"], "≤ -20", lambda v: v <= -20, unit="dBc", fmt="{:+.0f}")
-            row("ACP ±3 MHz (rel.)", meas["ac3"], "≤ -40", lambda v: v <= -40, unit="dBc", fmt="{:+.0f}")
+def refresh_lb_buttons():
+    for b in LB_BUTTONS:
+        if LB["on"]:
+            b.color, b.hovercolor = "#0f3a24", "#15532f"; b.ax.set_facecolor(b.color)
+            b.label.set_text("LOOPBACK  ON  -  transmitting" if not SIM else "LOOPBACK  ON  (emulated)")
+            b.label.set_color("#8affc0")
         else:
-            dq = "DQPSK" in meas["modname"]
-            row("DEVM RMS", meas["devm_rms"], "≤ 20 %" if dq else "≤ 13 %",
-                (lambda v: v <= 20) if dq else (lambda v: v <= 13), unit="%", fmt="{:.1f}")
-            row("DEVM 99%", meas["devm_99"], "≤ 30 %" if dq else "≤ 20 %",
-                (lambda v: v <= 30) if dq else (lambda v: v <= 20), unit="%", fmt="{:.1f}")
-            row("DEVM peak", meas["devm_peak"], "≤ 35 %" if dq else "≤ 25 %",
-                (lambda v: v <= 35) if dq else (lambda v: v <= 25), unit="%", fmt="{:.1f}")
-            row("Rel. TX power", meas["relp"], "-4 .. +1", lambda v: -4 <= v <= 1, unit="dB")
-            row("20 dB bandwidth", meas["bw"], "≤ 1500", lambda v: v <= 1500)
-        return r
+            b.color, b.hovercolor = "#3a1518", "#4a1d20"; b.ax.set_facecolor(b.color)
+            b.label.set_text("LOOPBACK  OFF  -  press to start"); b.label.set_color("#ffb3b3")
+
+
+def toggle_lb(_=None):
+    LB["on"] = not LB["on"]
+    STATS.reset()
+    refresh_lb_buttons(); fig.canvas.draw_idle()
+
+
+def make_lb_button(rect):
+    ax = fig.add_axes(rect)
+    b = Button(ax, "LOOPBACK")
+    _style_button(b)
+    b.label.set_fontsize(10)
+    b.on_clicked(toggle_lb)
+    LB_BUTTONS.append(b)
+    return ax, b
+
+
+def lb_emulate(n8):
+    """SIM: the VSG sequence through an emulated board loopback (TX level, 20 dB pad, RX gain,
+    crystal offset, phase noise, receiver noise, the LO leakage tone and ADC clipping) and then the
+    exact same 16 -> 8 MS/s decimator the live path uses."""
+    if LB["on"]:
+        buf, _ = bg.br_sequence(VG["mode"])
+        buf = np.roll(buf, -int(rng.integers(len(buf))))
+        tx = np.tile(buf, int(np.ceil(n8 / len(buf))) + 1)[:n8] / 0.6
+    else:
+        tx = np.zeros(n8, np.complex64)
+    x16 = frac_delay(sps.resample_poly(tx, 2, 1), rng.uniform(0, 2))
+    n = len(x16); t = np.arange(n) / bg.LB_RX_RATE
+    A = 10 ** ((VG["txg"] + VA["rxg"] - 105) / 20)
+    off = 6e3 + 1.5e3 * np.sin(time.time() / 9)
+    if bg.BR_CHANNELS[VG["ch_i"]][1] == 0 and LB["on"]:         # ch 0 = 2402 MHz: busy with BLE / Wi-Fi
+        for _ in range(int(rng.integers(0, 3))):
+            st0 = int(rng.integers(0, n - 6000))
+            ble = bs.gfsk_mod(rng.integers(0, 2, 360).tolist(), 16, 0.5)[:6000]
+            x16[st0:st0 + len(ble)] += 10 ** (-38 / 20) * ble * np.exp(2j * np.pi * 3e6 * t[st0:st0 + len(ble)])
+    y = A * x16 * np.exp(1j * (2 * np.pi * off * t + np.cumsum(rng.standard_normal(n)) * 3e-4))
+    y = y + max(A, 0.05) * 0.03 * np.exp(2j * np.pi * bg.LB_LO_OFF * t)
+    nstd = 10 ** ((VA["rxg"] - 95) / 20) + 3e-4
+    y = y + nstd / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    y = np.clip(y.real, -1, 1) + 1j * np.clip(y.imag, -1, 1)
+    return bg.lb_decimate(y)
+
+
+def frac_delay(x, d):
+    """Delay a signal by d samples (any real value), band-limited (FFT phase ramp)."""
+    x = np.asarray(x, complex); k = np.fft.fftfreq(len(x)) * len(x)
+    return np.fft.ifft(np.fft.fft(x) * np.exp(-2j * np.pi * k * d / len(x))).astype(np.complex64)
+
+
+def lb_emulate_tuned(n8, c_ch, lo_sign, m_ch, img_dbc=-55):
+    """SIM for the ACP sweep: RX tuned to channel c_ch with its LO on side lo_sign, TX on channel m_ch.
+    Models what lands in view: the TX signal, the TX LO leakage (a real emission, 4.25 MHz above the TX
+    channel), the RX image of the TX (only if the LO side is chosen wrongly) and receiver noise."""
+    buf, _ = bg.br_sequence(VG["mode"])
+    buf = np.roll(buf, -int(rng.integers(len(buf))))
+    tx = np.tile(buf, int(np.ceil(n8 / len(buf))) + 1)[:n8] / 0.6
+    x16 = sps.resample_poly(tx, 2, 1).astype(np.complex64)
+    n = len(x16); t = np.arange(n) / bg.LB_RX_RATE
+    A = 10 ** ((VG["txg"] + VA["rxg"] - 105) / 20)
+    d = (m_ch - c_ch) * 1e6
+    y = np.zeros(n, complex)
+    if abs(d) < 7.5e6:
+        y += A * x16 * np.exp(2j * np.pi * (d + 6e3) * t)
+    img = 8.5e6 * lo_sign - d
+    if abs(img) < 7.5e6:
+        y += A * 10 ** (img_dbc / 20) * np.conj(x16) * np.exp(2j * np.pi * img * t)
+    lk = d + bg.LB_LO_OFF
+    if abs(lk) < 7.5e6:
+        y += A * 0.6 * 10 ** (-48 / 20) * np.exp(2j * np.pi * lk * t)
+    y += max(A, 0.05) * 0.03 * np.exp(2j * np.pi * lo_sign * bg.LB_LO_OFF * t)
+    nstd = 10 ** ((VA["rxg"] - 95) / 20) + 3e-4
+    y += nstd / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    y = np.clip(y.real, -1, 1) + 1j * np.clip(y.imag, -1, 1)
+    return bg.lb_decimate(y)
+
+
+def run_acp_sweep(set_status_cb):
+    """TRM/CA/06 over the whole band: the VSG keeps transmitting (switched to PRBS9, as the spec requires)
+    while the receiver steps across the band. Per channel: power in f(N) +/- 500 kHz, time-averaged over
+    the capture (the spec's average detector), max hold over 2 captures."""
+    m_ch = bg.BR_CHANNELS[VG["ch_i"]][1]
+    saved = VG["mode"]; VG["mode"] = "PRBS9"
+    if not SIM:
+        time.sleep(0.25)
+    pw = {}
+    plan = bg.acp_sweep_plan(m_ch)
+    for i, (c, sgn, chans) in enumerate(plan):
+        set_status_cb(f"SWEEP {i + 1}/{len(plan)}")
+        for _ in range(2):
+            x = lb_emulate_tuned(int(0.03 * bp.FS), c, sgn, m_ch) if SIM else \
+                radio.capture_lb(2402e6 + c * 1e6, VA["rxg"], int(0.03 * bp.FS), sgn)
+            f, P = sps.welch(x, fs=bp.FS, nperseg=1024, return_onesided=False, detrend=False)
+            f, P = np.fft.fftshift(f), np.fft.fftshift(P)
+            for nch in chans:
+                o = (nch - c) * 1e6
+                pw[nch] = max(pw.get(nch, 0.0), float(P[(f > o - 0.5e6) & (f <= o + 0.5e6)].sum()))
+    VG["mode"] = saved
+    if not SIM:
+        time.sleep(0.25)
+    ref = pw.get(m_ch, 1e-30)
+    rel = {nch: 10 * np.log10(v / ref + 1e-30) for nch, v in pw.items() if nch != m_ch}
+    STATS.sweep = {"ch": m_ch, "rel": rel, "eval": bg.acp_sweep_eval(rel, m_ch), "t": time.time()}
+    SWEEP["view"] = "sweep"
+
+
+def draw_sweep(ax):
+    ax.clear(); dark_ax(ax)
+    sw = STATS.sweep; m = sw["ch"]; ev = sw["eval"]
+    ch = np.array(sorted(sw["rel"])); v = np.array([sw["rel"][c] for c in ch])
+    exc = {n for n, _ in ev["exceptions"]}
+    cols = [ACCENT2 if c in exc else (MASK_C if (abs(c - m) == 2 and val > bg.BR_LIM["acp2"]) or
+            (abs(c - m) >= 3 and val > bg.BR_LIM["acp3"] and c not in exc) else ACCENT) for c, val in zip(ch, v)]
+    ax.bar(ch, v + 90, bottom=-90, width=0.8, color=cols)
+    ax.bar([m], [90], bottom=-90, width=0.8, color=PASS_C)
+    ax.plot([m - 2.5, m - 1.5], [-20, -20], [m + 1.5, m + 2.5], [-20, -20], color=MASK_C, lw=1.5)
+    ax.plot([0, m - 2.5], [-40, -40], [m + 2.5, 78], [-40, -40], color=MASK_C, lw=1.0, ls="--")
+    ax.set_xlim(-1, 79); ax.set_ylim(-90, 5)
+    grid(ax, "channel N (2402 + N MHz)", "dBc (1 MHz band)")
+    pane_title(ax, f"ACP over the band - TX ch {m}  ({'PASS' if ev['ok'] else 'FAIL'}"
+                   f"{', ' + str(len(exc)) + ' exception(s)' if exc else ''})")
+
+
+def dynamic_range_db(x8):
+    """In-burst power vs the noise in 1 MHz between bursts: ~ the lowest ACP the setup can measure."""
+    b = bp.find_bursts(x8)
+    if not b:
+        return None
+    p = np.abs(x8) ** 2
+    ps = np.mean(np.concatenate([p[s:e] for s, e in b]))
+    # packets fill ~30 % of the time, so the median power is noise (complex noise: mean = median / ln 2);
+    # noise over the ~7 MHz receive band -> per 1 MHz
+    pn = np.median(p) / np.log(2) / 7.0
+    return float(10 * np.log10(ps / (pn + 1e-30)))
+
+
+# ================================================================== VSG (signal generator) - BR DH1
+def build_vsg():
+    P = {"axes": [], "texts": []}
+    axTL = panel_axes([0.035, 0.52, 0.30, 0.34]); axTR = panel_axes([0.375, 0.52, 0.30, 0.34])
+    axBL = panel_axes([0.035, 0.08, 0.30, 0.34])
+    axBR = fig.add_axes([0.375, 0.08, 0.30, 0.34]); axBR.axis("off")
+    P["axes"] += [axTL, axTR, axBL, axBR]
+
+    T = lambda x, y, s, **k: P["texts"].append(fig.text(x, y, s, **k))
+    T(0.70, 0.905, "VSG CONTROL", fontsize=11, weight="bold", color=LOGO)
+    T(0.70, 0.875, "Packet: BR DH1 · 27-byte payload · GFSK BT 0.5, h 0.32 · test mode",
+      fontsize=7.8, color=SUBINK)
+    T(0.70, 0.845, "Channel", fontsize=9, color=INK)
+    axch = fig.add_axes([0.70, 0.69, 0.28, 0.15], facecolor=PANEL)
+    r_ch = RadioButtons(axch, [c[0] for c in bg.BR_CHANNELS], active=VG["ch_i"], activecolor=ACCENT)
+    _style_radio(r_ch, axch)
+    T(0.70, 0.67, "Payload", fontsize=9, color=INK)
+    axpl = fig.add_axes([0.70, 0.535, 0.28, 0.13], facecolor=PANEL)
+    r_pl = RadioButtons(axpl, bg.BR_PAYLOAD_MODES, active=0, activecolor=ACCENT)
+    _style_radio(r_pl, axpl)
+    axtx = fig.add_axes([0.76, 0.495, 0.19, 0.022])
+    s_tx = Slider(axtx, "TX level", 0, 89.75, valinit=VG["txg"], valstep=0.25); _style_slider(s_tx)
+    axlb, b_lb = make_lb_button([0.70, 0.415, 0.28, 0.06])
+    T(0.70, 0.388, "Wiring: RF A TX/RX  ->  20-40 dB attenuator  ->  RF B RX2", fontsize=7.8, color="#ff9a9a")
+    T(0.70, 0.17, textwrap.fill(
+        "Channels: the RF.TS runs 20 dB BW, modulation, ICFT and drift on Low / Mid / High, and ACP with the "
+        "transmitter on ch 3 / Mid / 75. "
+        "AUTO sends PRBS9, 11110000 and 10101010 packets in turn, so the VSA can run every RF.TS "
+        "transmitter test from one stream. Pick a single pattern to look at one test. The VSA follows "
+        "these settings automatically - nothing to set there. Start with a moderate TX level; the VSA "
+        "shows if the signal is too weak (dynamic range) or clipping. EDR and LE will be added once "
+        "BR DH1 is validated on the board.", 66), fontsize=7.8, color=SUBINK, va="bottom")
+    P["axes"] += [axch, axpl, axtx, axlb]
+    P["widgets"] = [r_ch, r_pl, s_tx, b_lb]
+    P["widget_axes"] = [axch, axpl, axtx, axlb]
+
+    def on_ch(l):
+        VG["ch_i"] = [c[0] for c in bg.BR_CHANNELS].index(l); STATS.reset()
+
+    def on_pl(l):
+        VG["mode"] = l; STATS.reset()
+    r_ch.on_clicked(on_ch); r_pl.on_clicked(on_pl)
+    s_tx.on_changed(lambda v: VG.update(txg=float(v)))
+    cache = {"key": None}
 
     def on_show():
-        if SIM:
-            info.set_text(textwrap.fill("SIMULATION: nothing is transmitted. The cable+attenuator is a "
-                                        "software model. Tick TX ON to inject the modelled packet.", 44))
-            AS["tx_on"] = AS["tx_on"]
-        else:
-            info.set_text(textwrap.fill("Connect RF A TX/RX -> 30-40 dB attenuator -> RF B RX2, then tick "
-                                        "TX ON. Receive-only until then.", 44))
+        refresh_lb_buttons(); cache["key"] = None
 
     def update():
-        if AS["retune"] and not SIM:
-            AS["retune"] = False
-            try:
-                radio.set_tx(a_freq(), AS["txg"])
-            except Exception as e:
-                info.set_text(f"Board: {e}")
-        x = a_capture(int(RATE * 0.03))
-        k = bp.MODES[AS["mode"]][1]
-        bursts, res = bp.analyse_capture(x, k, max_bursts=8)
-        good = [r for r in res if r.get("ok")]
-        peak = 20 * np.log10(np.max(np.abs(x)) + 1e-9)
-        noise = 10 * np.log10(np.median(np.abs(x) ** 2) + 1e-20)
-        if bursts:
-            f, pdb = bp.spectrum_gated(x, bursts); pdb = pdb - np.max(pdb)
-            sline.set_data(f / 1e6, pdb); bw = bp.bw20(f, pdb) / 1e3; ac = bp.acp(f, pdb)
-        else:
-            f, pdb = bp.spectrum_gated(x, []); sline.set_data(f / 1e6, pdb - np.max(pdb))
-            bw, ac = None, {1: None, 2: None, 3: None}
-        axs.set_title(f"Burst spectrum · ch {AS['ch']} = {a_freq()/1e6:.0f} MHz", fontsize=8.5, color=INK)
-        edr = [r for r in good if "devm_rms_pct" in r]
-        if edr and len(edr[-1]["const"]):
-            c = edr[-1]["const"]; cpts.set_offsets(np.c_[c.real, c.imag])
-        else:
-            cpts.set_offsets(np.empty((0, 2)))
+        pats = bg.br_patterns_for(VG["mode"])
+        feat = pats[int(time.time() / 2.5) % len(pats)]               # AUTO: rotate the preview
+        mode_txt.set_text(f"VSG · {vg_cfg_text()}")
+        set_status("TX ON" if (LB["on"] and not SIM) else ("LOOPBACK" if LB["on"] else "READY"),
+                   FAIL_C if (LB["on"] and not SIM) else (PASS_C if LB["on"] else ACCENT))
+        key = (VG["ch_i"], VG["mode"], feat)
+        if key == cache["key"]:
+            return
+        cache["key"] = key
+        pkt, info = bg.br_packet(feat)
+        x = np.asarray(pkt)
+        # spectrum of the packet
+        pk, av = bg._burst_psd(x[2 * bp.SPS:-2 * bp.SPS])
+        draw_psd(axTL, f"Generated spectrum ({feat})", pk, acp_vals=None)
+        # frequency vs time around the payload start (1 bit = 1 us; packet bits start at t = 2 us)
+        fr = bp.inst_freq(x) / 1e3; t = np.arange(len(fr)) / bp.SPS - 2.0
+        w = (t >= 116) & (t <= 186)
+        axTR.clear(); dark_ax(axTR); shade_fields(axTR, ytxt=245, w=(116, 186))
+        trace(axTR, t[w], fr[w], ACCENT, lw=1.0)
+        bits = bp.access_code_bits(LAP) + [b for b in bp.header_bits(1, info["type"], UAP) for _ in range(3)]
+        for lv in (-160, 160):
+            axTR.axhline(lv, color=MASK_C, ls="--", lw=0.8)
+        axTR.set_xlim(116, 186); axTR.set_ylim(-260, 260)
+        grid(axTR, "time from packet start (us)", "frequency (kHz)")
+        pane_title(axTR, f"Frequency vs time - payload {feat}")
+        # packet structure + payload bits
+        axBL.clear(); dark_ax(axBL); axBL.set_xlim(-4, 370); axBL.set_ylim(-1.2, 3.2); axBL.set_yticks([])
+        x0 = 0
+        for name, nb, col in BR_FIELDS:
+            axBL.add_patch(Rectangle((x0, 1.6), nb, 1.0, fc=col, ec=PANEL_E))
+            if nb >= 40:
+                axBL.text(x0 + nb / 2, 2.1, f"{name}\n{nb} b", ha="center", va="center", fontsize=7, color=INK)
+            else:                                          # narrow field: label above the bar
+                axBL.text(x0 + nb / 2, 2.68, f"{name} {nb} b", ha="center", va="bottom", fontsize=6.6, color=INK)
+            x0 += nb
+        data_bits = bp.bytes_to_bits(info["data"])[:48]
+        xs = np.linspace(134, 366, 48, endpoint=False)
+        axBL.vlines(xs, 0, np.array(data_bits) * 1.0, color=ACCENT, lw=2.0)
+        axBL.plot(xs, data_bits, "o", ms=3, color=LOGO)
+        axBL.plot([134, 134, 366, 366], [1.55, 1.3, 1.3, 1.55], color=SUBINK, lw=0.8)
+        axBL.text(250, -0.55, "first 48 payload bits (on-air order)   " +
+                  " ".join(f"{b:02X}" for b in info["data"][:6]) + " ...", ha="center", fontsize=7.5, color=SUBINK)
+        axBL.set_xlabel("bit position in packet (= us)", fontsize=8.5)
+        pane_title(axBL, "Packet structure (DH1, 366 us)")
+        # summary table
+        bw = bg.bw20(pk)[0]
+        rows = [("Packet type", "DH1 (TYPE 0100)", "1 slot", None),
+                ("Access code", "LAP 9E8B33 (GIAC)", "72 bits", None),
+                ("Sync word", "475C58CC73345E72", "BCH(64,30)", None),
+                ("Header", "LT_ADDR 1  HEC", "UAP 0x47", None),
+                ("Payload", f"27 B  {feat}", "no whitening", None),
+                ("Payload CRC", "CRC-16 (UAP)", "libbtbb-exact", None),
+                ("Modulation", "GFSK 1 Msym/s", "+/-160 kHz", None),
+                ("Packet length", "366 us", "slot 1250 us", None),
+                ("Channel", f"{vg_freq()/1e6:.0f} MHz", f"ch {bg.BR_CHANNELS[VG['ch_i']][1]}", None),
+                ("20 dB BW (ideal)", f"{bw:.0f} kHz", "<= 1000", None)]
+        readout(axBR, "GENERATED PACKET", rows,
+                ("LOOPBACK ON" if LB["on"] else "LOOPBACK OFF", PASS_C if LB["on"] else IDLE_C))
 
-        def avg(key):
-            v = [r[key] for r in good if key in r]
-            return float(np.mean(v)) if v else None
-
-        def mx(key):
-            v = [abs(r[key]) for r in good if key in r]
-            return float(np.max(v)) if v else None
-        hec = sum(1 for r in good if r.get("hec_ok")); crc = sum(1 for r in good if r.get("crc_ok"))
-        last = good[-1] if good else {}
-        modname = ["GFSK", "pi/4-DQPSK", "8DPSK"][k - 1]
-        meas = {"icft": avg("icft_khz"), "drift": mx("drift_khz"), "dev_avg": avg("dev_avg_khz"),
-                "dev_max": avg("dev_max_khz"), "bw": bw, "ac2": ac[2], "ac3": ac[3],
-                "devm_rms": avg("devm_rms_pct"), "devm_99": avg("devm_99_pct"),
-                "devm_peak": mx("devm_peak_pct"), "relp": avg("rel_power_db"), "modname": modname}
-        rows = build_rows(k, meas)
-        for i, objs in enumerate(rowslots):
-            if i < len(rows):
-                nm, val, lim, verd, col = rows[i]
-                objs[0].set_text(nm); objs[0].set_color(INK)
-                objs[1].set_text(val); objs[1].set_color(INK)
-                objs[2].set_text(lim); objs[2].set_color(SUBINK)
-                objs[3].set_text(verd); objs[3].set_color(col)
-            else:
-                for o in objs:
-                    o.set_text("")
-        verds = [rw[3] for rw in rows]
-        if not AS["tx_on"] or not good:
-            ov, oc = "IDLE", IDLE_C
-        elif "FAIL" in verds:
-            ov, oc = "FAIL", FAIL_C
-        elif "PASS" in verds:
-            ov, oc = "PASS", PASS_C
-        else:
-            ov, oc = "IDLE", IDLE_C
-        set_status(ov, oc)
-        clip = "  (CLIPPING)" if peak > -2 else ""
-        count_txt.set_text("\n".join([
-            f"Decoded packets  {len(good):3d} / {len(bursts):3d} bursts",
-            f"HEC ok {hec:3d}    CRC ok {crc:3d}",
-            f"RX peak {peak:6.1f} dBFS{clip}", f"Noise   {noise:6.1f} dBFS", "",
-            f"Last  LT_ADDR {last.get('lt_addr','-')}  TYPE {last.get('type','-')}  LEN {last.get('len','-')}",
-            "  data: " + (last["data"][:18].hex(" ") if last.get("data") else "-")]))
-        devm_txt.set_text(f"DEVM {meas['devm_rms']:.1f}% rms" if edr and meas["devm_rms"] else "")
-        vals["pa"].set_text(f"{AS['txg']:.1f} dB" if AS["tx_on"] else "OFF")
-        vals["txmix"].set_text(f"LO {(a_freq()+LO_OFF)/1e6:.0f}")
-        vals["rxmix"].set_text(f"LO {(a_freq()+LO_OFF)/1e6:.0f}")
-        vals["lna"].set_text(f"{AS['rxg']:.0f} dB"); vals["adc"].set_text(f"peak {peak:.0f}")
-        vals["mod"].set_text(modname); vals["usb_tx"].set_text("8 MS/s" if AS["tx_on"] else "idle")
-        vals["usb_rx"].set_text("8 MS/s"); vals["demod"].set_text(f"CRC {crc}/{len(good)}")
-        vals["cable"].set_text("signal" if bursts else "no signal")
-
-    P["on_show"] = on_show
-    P["update"] = update
+    P["on_show"] = on_show; P["update"] = update
     return P
 
 
-# ---------- Walkthrough panel ----------
+# ================================================================== VSA (analyser) - follows the VSG
+def build_vsa():
+    P = {"axes": [], "texts": []}
+    axTL = panel_axes([0.035, 0.52, 0.30, 0.34]); axTR = panel_axes([0.375, 0.52, 0.30, 0.34])
+    axBL = panel_axes([0.035, 0.08, 0.30, 0.34])
+    axBR = fig.add_axes([0.375, 0.08, 0.30, 0.34]); axBR.axis("off")
+    P["axes"] += [axTL, axTR, axBL, axBR]
+    T = lambda x, y, s, **k: (P["texts"].append(fig.text(x, y, s, **k)), P["texts"][-1])[1]
+    T(0.70, 0.905, "VSA", fontsize=11, weight="bold", color=LOGO)
+    follow = T(0.70, 0.875, "", fontsize=8.2, color=INK)
+    axlb, b_lb = make_lb_button([0.70, 0.795, 0.28, 0.06])
+    gain_txt = T(0.70, 0.77, "", fontsize=8, color=SUBINK, va="top")
+    axrs = fig.add_axes([0.70, 0.695, 0.085, 0.04]); b_rs = Button(axrs, "Reset"); _style_button(b_rs)
+    axsw = fig.add_axes([0.79, 0.695, 0.105, 0.04]); b_sw = Button(axsw, "ACP sweep"); _style_button(b_sw)
+    axvw = fig.add_axes([0.90, 0.695, 0.08, 0.04]); b_vw = Button(axvw, "View"); _style_button(b_vw)
+    demod = T(0.70, 0.675, "", fontsize=7.6, color=INK, va="top", family="monospace")
+    P["axes"] += [axlb, axrs, axsw, axvw]
+    P["widgets"] = [b_lb, b_rs, b_sw, b_vw]
+    P["widget_axes"] = [axlb, axrs, axsw, axvw]
+    b_rs.on_clicked(lambda e: (STATS.reset(), SWEEP.update(view="spectrum")))
+    b_sw.on_clicked(lambda e: SWEEP.update(run=True))
+    b_vw.on_clicked(lambda e: SWEEP.update(view="spectrum" if SWEEP["view"] == "sweep" or not STATS.sweep
+                                           else "sweep"))
+    cfg = {"key": None}
+
+    def on_show():
+        refresh_lb_buttons()
+
+    def update():
+        key = (VG["ch_i"], VG["mode"])
+        if key != cfg["key"]:
+            STATS.reset(); cfg["key"] = key
+        follow.set_text("Follows VSG:  " + vg_cfg_text())
+        mode_txt.set_text("VSA · " + vg_cfg_text())
+        n8 = int(0.03 * bp.FS)
+        x8 = lb_emulate(n8) if SIM else radio.capture_lb(vg_freq(), VA["rxg"], n8)
+        if x8 is None or len(x8) < 10000:
+            set_status("NO SAMPLES", IDLE_C); return
+        peak = float(20 * np.log10(np.max(np.abs(x8)) + 1e-9))
+        VA["peak"], VA["clip"] = peak, peak > -1.0
+        if VA["auto"]:                                         # auto RX gain: keep the peak near -8 dBFS
+            if peak > -3 and VA["rxg"] > 0:
+                VA["rxg"] = max(0.0, VA["rxg"] - 6)
+            elif peak < -20 and VA["rxg"] < 76:
+                VA["rxg"] = min(76.0, VA["rxg"] + 4)
+        m_ch = bg.BR_CHANNELS[VG["ch_i"]][1]
+        if not VA["clip"]:
+            STATS.add_capture(x8, VG["mode"], m_ch)
+        if SWEEP["run"]:
+            SWEEP["run"] = False
+            if LB["on"]:
+                def _st(t):
+                    set_status(t, ACCENT); fig.canvas.draw_idle(); plt.pause(0.001) if not SELFTEST else None
+                run_acp_sweep(_st)
+        dr = dynamic_range_db(x8)
+        VA["dr"] = dr
+        drs = f"{dr:.0f} dB" if dr else "-"
+        gain_txt.set_text(f"RX gain {VA['rxg']:.0f} dB (auto)   peak {peak:.0f} dBFS\n"
+                          f"dynamic range {drs}" + ("   (need >= 45 dB for ACP)" if (dr and dr < 45) else "")
+                          + ("\nADC CLIPPING - lowering gain" if VA["clip"] else ""))
+        # ---- spectrum ----
+        sp = STATS.spec_pattern()
+        if SWEEP["view"] == "sweep" and STATS.sweep:
+            draw_sweep(axTL)
+        elif sp:
+            draw_psd(axTL, f"RF spectrum ({sp}, RBW 10 kHz)", STATS.pk[sp], acp_vals=bg.acp(STATS.av[sp]),
+                     av_lin=STATS.av[sp], intf=STATS.intf)
+        else:
+            pk, _ = bg._burst_psd(x8[:200000])
+            draw_psd(axTL, "RF spectrum (no packets)", pk, show_bw=False)
+        # ---- demodulated frequency + FSK error of the last packet ----
+        r = STATS.last
+        axTR.clear(); dark_ax(axTR); axBL.clear(); dark_ax(axBL)
+        if r:
+            t = np.arange(len(r["freq_khz"])) / bp.SPS                 # bit-aligned (fractional timing)
+            w = (t >= 116) & (t <= 186)
+            shade_fields(axTR, ytxt=245, w=(116, 186))
+            trace(axTR, t[w], r["freq_khz"][w], ACCENT, lw=1.0)
+            cen_t = np.arange(r["nbits"]) + 0.5
+            m = (cen_t >= 116) & (cen_t <= 186)
+            axTR.plot(cen_t[m], r["cen_khz"][m], "o", ms=3, color=LOGO)
+            for lv in (-160, 160):
+                axTR.axhline(lv, color=MASK_C, ls="--", lw=0.8)
+            axTR.set_xlim(116, 186); axTR.set_ylim(-260, 260)
+            grid(axTR, "time from packet start (us)", "frequency (kHz)")
+            pane_title(axTR, f"Demodulated frequency - last packet ({r['pattern'] or '?'})")
+            bt = np.arange(r["nbits"])
+            shade_fields(axBL, alpha=0.35, label=False)
+            axBL.plot(bt, r["fsk_err_khz"], ".", ms=2.5, color=ACCENT, label="FSK error per bit")
+            r10 = STATS.last_pat.get("10101010")
+            if r10 is not None and "blocks_khz" in r10:
+                bx = r10["d0"] + 6 + 10 * np.arange(len(r10["blocks_khz"]))
+                axBL.step(bx, r10["blocks_khz"], where="mid", color=ACCENT2, lw=1.6,
+                          label="drift fk - f0 (last 1010 packet)")
+            for lv in (-25, 25):
+                axBL.axhline(lv, color=MASK_C, ls="--", lw=0.8)
+            axBL.set_xlim(0, r["nbits"]); axBL.set_ylim(-45, 45)
+            axBL.legend(loc="lower right", fontsize=7, facecolor=PANEL, edgecolor=PANEL_E, labelcolor=INK)
+            grid(axBL, "bit / time in packet (us)", "kHz")
+            pane_title(axBL, f"FSK error ({r['fsk_rms_khz']:.2f} kHz rms) and drift (limit +/-25)")
+        else:
+            for ax, ttl in ((axTR, "Demodulated frequency"), (axBL, "FSK error and drift")):
+                grid(ax, "", ""); pane_title(ax, ttl)
+                ax.text(0.5, 0.5, "no packets" + ("" if LB["on"] else "\npress LOOPBACK"), transform=ax.transAxes,
+                        ha="center", va="center", color=SUBINK, fontsize=11)
+        # ---- RF.TS results ----
+        summ = STATS.summary(m_ch)
+        rows = [(f"{tid} {nm}"[:30], v, lim, ok) for tid, nm, v, lim, ok in summ]
+        oks = [ok for *_, ok in summ if ok is not None]
+        c = STATS.counts()
+        if not c["bursts"]:
+            verdict = ("NO PACKETS - LOOPBACK OFF" if not LB["on"] else "WAITING FOR PACKETS", IDLE_C)
+        elif False in oks:
+            verdict = ("FAIL", FAIL_C)
+        else:
+            n_run = len(oks)
+            verdict = (f"PASS  ({n_run}/9 tests with >= 10 packets)" if n_run < 9 else "PASS  - all 9 tests", PASS_C)
+        readout(axBR, "RF.TS TRANSMITTER TESTS  (BR DH1)", rows, verdict, fs=7.0, row_h=0.066)
+        set_status(verdict[0].split()[0] if c["bursts"] else ("IDLE" if not LB["on"] else "WAITING"), verdict[1])
+        # ---- demodulation table ----
+        L = []
+        if r:
+            dhex = " ".join(f"{b:02X}" for b in r["data"][:9])
+            L += ["DEMODULATION  (last packet)",
+                  f"Access code  LAP 9E8B33   sync err {r.get('sync_errors', 0)}",
+                  f"Header       LT_ADDR {r['lt_addr']}  TYPE {r['type']:04b} ({'DH1' if r['type'] == 4 else '?'})",
+                  f"             FLOW {r['flow']} ARQN {r['arqn']} SEQN {r['seqn']}  HEC {'OK' if r['hec_ok'] else 'BAD'}",
+                  f"Payload hdr  LLID {r['llid']:02b}  FLOW {r['pflow']}  LEN {r['len']}",
+                  f"Payload      {dhex} ..",
+                  f"Pattern      {r['pattern'] or 'unknown'}    CRC-16 {'OK' if r['crc_ok'] else 'BAD'}"]
+        else:
+            L += ["DEMODULATION  (last packet)", "  - no packet decoded yet -"]
+        per = f"{100 * c['per']:.1f} %" if c["per"] is not None else "-"
+        ber = f"{c['ber']:.1e}" if c["ber"] else ("0" if c["ber"] == 0 else "-")
+        L += ["", f"Packets   {c['bursts']} rx   CRC ok {c['crc']}   PER {per}",
+              "          " + "  ".join(f"{p} {n}" for p, n in c["by_pat"].items()),
+              f"Bit errors {STATS.bit_err} / {STATS.bit_tot}   BER {ber}", "",
+              "* ACP limits are absolute in the spec (-20 / -40 dBm);",
+              "  shown relative to the carrier = assumes 0 dBm output.",
+              "  'ACP sweep' measures every channel (spec CA/06);",
+              "  run it with the VSG on ch 3, Mid or ch 75."]
+        demod.set_text("\n".join(L))
+
+    P["on_show"] = on_show; P["update"] = update
+    return P
+
+
+# ================================================================== SIMULATION (walkthrough)
 def build_walkthrough():
     P = {"axes": [], "texts": []}
-    axd = panel_axes([0.012, 0.6, 0.976, 0.30]); P["axes"].append(axd)
+    axd = panel_axes([0.012, 0.575, 0.976, 0.275]); P["axes"].append(axd)
     boxes, vals = loopback_diagram(axd)
-    axstage = panel_axes([0.055, 0.2, 0.60, 0.33]); P["axes"].append(axstage)
-    axcap = fig.add_axes([0.055, 0.05, 0.60, 0.13]); axcap.axis("off"); P["axes"].append(axcap)
-    cap_txt = axcap.text(0, 1, "", va="top", fontsize=9.5, color=INK)
-    hint = fig.text(0.715, 0.5, "WALKTHROUGH   (← → keys, Space = play)", fontsize=9,
-                    weight="bold", color=INK); P["texts"].append(hint)
-    axprev = fig.add_axes([0.715, 0.44, 0.125, 0.045]); b_prev = Button(axprev, "◄ Prev")
-    axnext = fig.add_axes([0.85, 0.44, 0.125, 0.045]); b_next = Button(axnext, "Next ►")
-    axplay = fig.add_axes([0.715, 0.385, 0.125, 0.045]); b_play = Button(axplay, "Play")
-    lmode = fig.text(0.715, 0.34, "Mode / pattern (rebuild packet)", fontsize=9, color=INK); P["texts"].append(lmode)
-    axwm = fig.add_axes([0.715, 0.24, 0.27, 0.085], facecolor=PANEL); r_mode = RadioButtons(axwm, list(bp.MODES), active=0)
-    axwp = fig.add_axes([0.715, 0.17, 0.14, 0.055], facecolor=PANEL); r_pat = RadioButtons(axwp, bp.PATTERNS, active=0)
+    axstage = panel_axes([0.055, 0.255, 0.60, 0.275]); P["axes"].append(axstage)
+    axcap = fig.add_axes([0.055, 0.03, 0.60, 0.15]); axcap.axis("off"); P["axes"].append(axcap)
+    cap_txt = axcap.text(0, 1, "", va="top", fontsize=9.4, color=INK)
+    T = lambda x, y, s, **k: (P["texts"].append(fig.text(x, y, s, **k)), P["texts"][-1])[1]
+    T(0.70, 0.52, "SIMULATION   (<- -> keys, Space = play)", fontsize=10, weight="bold", color=LOGO)
+    T(0.70, 0.475, "One packet, built in software, stepped through every block of the\n"
+      "transmit and receive chain. No board or transmission needed.", fontsize=8.3, color=SUBINK)
+    axprev = fig.add_axes([0.70, 0.42, 0.13, 0.045]); b_prev = Button(axprev, "<= Prev")
+    axnext = fig.add_axes([0.845, 0.42, 0.13, 0.045]); b_next = Button(axnext, "Next =>")
+    axplay = fig.add_axes([0.70, 0.36, 0.13, 0.045]); b_play = Button(axplay, "Play")
+    for b in (b_prev, b_next, b_play):
+        _style_button(b)
+    T(0.70, 0.325, "Standard", fontsize=9, color=INK)
+    axwm = fig.add_axes([0.70, 0.225, 0.27, 0.09], facecolor=PANEL)
+    r_mode = RadioButtons(axwm, list(bp.MODES), active=0, activecolor=ACCENT)
+    T(0.70, 0.205, "Payload", fontsize=9, color=INK)
+    axwp = fig.add_axes([0.70, 0.13, 0.14, 0.07], facecolor=PANEL)
+    r_pat = RadioButtons(axwp, bp.PATTERNS, active=0, activecolor=ACCENT)
+    _style_radio(r_mode, axwm); _style_radio(r_pat, axwp)
+    pkt_txt = T(0.85, 0.2, "", fontsize=7.6, color=SUBINK, va="top", family="monospace")
+    T(0.70, 0.075, "Changing standard or payload rebuilds the packet and redraws the\n"
+      "current step. LE / Channel Sounding come after BR is validated.", fontsize=7.8, color=SUBINK)
     P["axes"] += [axprev, axnext, axplay, axwm, axwp]
     P["widgets"] = [b_prev, b_next, b_play, r_mode, r_pat]
     P["widget_axes"] = [axprev, axnext, axplay, axwm, axwp]
@@ -544,14 +897,43 @@ def build_walkthrough():
             if kk == "cable":
                 b.set_linewidth(2.6 if on else 1.5); b.set_edgecolor(ACCENT if on else "#d2691e")
             else:
-                b.set_facecolor("#dcebff" if on else "white"); b.set_linewidth(2.6 if on else 1.1)
-                b.set_edgecolor(ACCENT if on else "#30424f")
+                b.set_facecolor("#10344e" if on else BOX_FC); b.set_linewidth(2.4 if on else 1.1)
+                b.set_edgecolor(ACCENT if on else BOX_EC)
+
+    def leg(ax, loc="upper right"):
+        ax.legend(loc=loc, fontsize=7.2, facecolor=PANEL, edgecolor=PANEL_E, labelcolor=INK)
 
     def build_stages():
-        k = bp.MODES[st["mode"]][1]
-        pkt, info = bp.build_packet(st["mode"], st["pattern"], nbytes=(10 if k == 1 else 16))
+        mode, pat = st["mode"], st["pattern"]
+        k = bp.MODES[mode][1]
+        nby = 10 if k == 1 else 16
+        pkt, info = bp.build_packet(mode, pat, nbytes=nby)
         bb = pkt.astype(complex); N = len(bb)
-        t = np.arange(N) / bp.FS * 1e6
+        t = np.arange(N) / bp.SPS - 2.0                       # us from the first access-code bit
+        modname = ["GFSK", "pi/4-DQPSK", "8DPSK"][k - 1]
+        data, n = info["data"], info["len"]
+        ac = bp.access_code_bits(LAP)
+        hdr3 = [b for b in bp.header_bits(1, info["type"], UAP) for _ in range(3)]
+        phh = (bp.int_to_bits(1, 2) + [1] + bp.int_to_bits(n, 5)) if k == 1 else \
+              (bp.int_to_bits(2, 2) + [1] + bp.int_to_bits(n, 10) + [0, 0, 0])
+        body = phh + bp.bytes_to_bits(data)
+        body = body + bp.crc16(body, UAP)
+        hexs = " ".join(f"{b:02X}" for b in data[:8])
+        if k == 1:
+            fields = [("Access code", 72, "#103a24"), ("Header x3", 54, "#3a2c0e"), ("PL hdr", len(phh), "#2c1844"),
+                      (f"Payload {n} B", 8 * n, "#0c2c44"), ("CRC", 16, "#3c1418")]
+            ps_us = 126.0
+        else:
+            nsym = int(np.ceil(len(body) / k))
+            fields = [("Access code", 72, "#103a24"), ("Header x3", 54, "#3a2c0e"), ("guard", 5, "#202a33"),
+                      ("sync", 11, "#2c1844"), (f"{modname} payload", nsym, "#0c2c44"), ("trl", 2, "#3c1418")]
+            ps_us = 126.0 + 5 + 11
+        tot_us = sum(f[1] for f in fields)
+        W0, W1 = 116.0, 176.0                                  # zoom: end of header -> into the payload
+        onair = ac + hdr3 + body
+        pkt_txt.set_text(f"Payload {n} bytes\n{hexs} ..\n" +
+                         (f"On air: {len(onair)} bits\n= {len(onair)} us GFSK" if k == 1 else
+                          f"126 GFSK bits + guard\n+ sync + {nsym} {modname}\nsymbols = {tot_us:.0f} us"))
         ifr = bp.inst_freq(bb) / 1e3
         duc = bb * np.exp(-1j * 2 * np.pi * 2e6 * np.arange(N) / bp.FS)
         foff = 14e3
@@ -559,192 +941,282 @@ def build_walkthrough():
         rxp = (bb * np.exp(1j * 2 * np.pi * foff * np.arange(N) / bp.FS)
                + 0.01 * (rng2.standard_normal(N) + 1j * rng2.standard_normal(N))).astype(np.complex64)
         ifr_rx = bp.inst_freq(rxp) / 1e3
-        r = bp.analyse_burst(rxp, LAP, UAP, k_hint=k)
-        ac = bp.access_code_bits(LAP)
-        hdr3 = [b for b in bp.header_bits(1, info["type"], UAP) for _ in range(3)]
-        allbits = ac + hdr3 + bp.bytes_to_bits(info["data"])
-        aclen, hdrlen = len(ac), len(ac) + len(hdr3)
-        gfsk_us = info["gfsk_samples"] / bp.SPS
-        fc = a_freq() / 1e6
-        modname = ["GFSK", "pi/4-DQPSK", "8DPSK"][k - 1]
+        r = bp.analyse_burst(np.r_[np.zeros(160), rxp, np.zeros(160)].astype(np.complex64), LAP, UAP, k_hint=k)
+        fc = 2441.0
+        from collections import Counter
+        npts = 4 if k == 2 else 8
+        dsteps = bp.dpsk_steps(body, k)[int(np.ceil(len(phh) / k)):(len(phh) + 8 * n) // k] if k > 1 else []
+        used = Counter(dsteps)
+
+        def win(a):
+            return (a >= W0) & (a <= W1)
+
+        def shade(ax, ylab=None, alpha=0.55):
+            x = 0.0
+            for name, nb, col in fields:
+                ax.axvspan(x, x + nb, color=col, alpha=alpha, lw=0, zorder=0)
+                xa, xb = max(x, W0), min(x + nb, W1)
+                if ylab is not None and xb - xa > 4:
+                    ax.text((xa + xb) / 2, ylab, name, ha="center", va="top", fontsize=7, color=SUBINK)
+                x += nb
 
         def d_bits(ax):
-            M = min(len(allbits), 108); b = allbits[:M]; idx = np.arange(M)
-            ax.axvspan(0, min(aclen, M), color="#eaf6ea", label="access code")
-            if M > aclen:
-                ax.axvspan(aclen, min(hdrlen, M), color="#fff2e0", label="header (FEC 1/3)")
-            if M > hdrlen:
-                ax.axvspan(hdrlen, M, color="#e9f2fb", label="payload + CRC")
-            ax.vlines(idx, 0, b, color=INK, lw=1.0); ax.plot(idx, b, "o", ms=2.5, color=INK)
-            ax.set_ylim(-0.25, 1.35); ax.set_yticks([0, 1]); ax.legend(loc="upper right", fontsize=7.2)
-            grid(ax, "bit index (on-air, LSB first)", "bit")
+            ax.set_xlim(W0, W1); ax.set_ylim(-0.35, 2.4); ax.set_yticks([0, 1])
+            x = 0.0
+            for name, nb, col in fields:                         # whole packet, squeezed into the bar
+                xa = W0 + x / tot_us * (W1 - W0); xb = W0 + (x + nb) / tot_us * (W1 - W0)
+                ax.add_patch(Rectangle((xa, 1.8), xb - xa, 0.45, fc=col, ec=PANEL_E))
+                if xb - xa > 5:
+                    ax.text((xa + xb) / 2, 2.025, name, ha="center", va="center", fontsize=6.6, color=INK)
+                x += nb
+            za, zb = W0 + W0 / tot_us * (W1 - W0), W0 + W1 / tot_us * (W1 - W0)
+            ax.plot([za, za, zb, zb], [1.75, 1.62, 1.62, 1.75], color=LOGO, lw=1)
+            ax.text((za + zb) / 2, 1.58, "zoom below", ha="center", va="top", fontsize=6.5, color=LOGO)
+            gf = ac + hdr3 + (body if k == 1 else [])
+            xs = np.arange(len(gf)) + 0.5
+            m = win(xs)
+            ax.vlines(xs[m], 0, np.array(gf)[m], color=ACCENT, lw=1.6)
+            ax.plot(xs[m], np.array(gf)[m], "o", ms=3, color=LOGO)
+            if k > 1:                                            # EDR: k bits per DPSK symbol (orange)
+                for i in range(int(W1 - ps_us) + 1):
+                    grp = body[i * k:(i + 1) * k]
+                    for j, bit in enumerate(grp):
+                        xx = ps_us + i + (j + 0.5) / k
+                        ax.vlines(xx, 0, bit, color=ACCENT2, lw=1.1); ax.plot(xx, bit, "o", ms=2.2, color=ACCENT2)
+            shade(ax, ylab=1.38)
+            grid(ax, "time / bit position in the packet (us)", "bit")
+            ax.text(W1 - 0.5, -0.27, f"payload {pat}: {hexs} ..", ha="right", fontsize=7.5, color=LOGO)
 
         def d_mod(ax):
-            m = int(min(gfsk_us, 90) * bp.SPS)
-            ax.plot(t[1:m], ifr[:m - 1], color=ACCENT, lw=1.0)
-            for lv in (-160, 160):
-                ax.axhline(lv, color=MASK_C, ls="--", lw=0.9)
-            grid(ax, "time (us)", "instantaneous freq (kHz)")
+            if k == 1:
+                m = win(t[1:])
+                trace(ax, t[1:][m], ifr[m], ACCENT, lw=1.0)
+                for lv in (-160, 160):
+                    ax.axhline(lv, color=MASK_C, ls="--", lw=0.9)
+                for bi in range(int(W0), int(W1)):
+                    if 0 <= bi < len(onair):
+                        ax.text(bi + 0.5, 200, str(onair[bi]), ha="center", fontsize=6.5, color=LOGO)
+                ax.set_xlim(W0, W1); ax.set_ylim(-250, 235); shade(ax, ylab=-195)
+                grid(ax, "time (us)", "instantaneous frequency (kHz)")
+            else:
+                steps = bp.dpsk_steps(body, k)[:int(W1 - ps_us)]
+                xs = ps_us + np.arange(len(steps)) + 0.5
+                m = win(t[1:]) & (t[1:] < 126)
+                ax.plot(t[1:][m], ifr[m] / 160 * 3, color="#7a8ea4", lw=0.9, label="GFSK header (frequency)")
+                ax.vlines(xs, 0, steps, color=ACCENT, lw=1.3)
+                ax.plot(xs, steps, "o", ms=5, color=ACCENT, label=f"{modname} phase step")
+                for i, s_ in enumerate(steps[:22]):
+                    ax.text(xs[i], s_ + (0.55 if s_ >= 0 else -0.55), "".join(map(str, body[i * k:(i + 1) * k])),
+                            ha="center", va="center", fontsize=6, color=LOGO)
+                ax.set_yticks(range(-4, 5))
+                ax.set_yticklabels(["-π", "-3π/4", "-π/2", "-π/4", "0", "π/4", "π/2", "3π/4", "π"])
+                ax.set_xlim(W0, W1); ax.set_ylim(-5, 5); shade(ax, ylab=-4.2); leg(ax, "upper left")
+                grid(ax, "time (us)", "phase step per symbol")
 
         def d_iq(ax):
-            m = int(min(60, t[-1]) * bp.SPS)
-            ax.plot(t[:m], bb.real[:m], color=ACCENT, lw=1.0, label="I")
-            ax.plot(t[:m], bb.imag[:m], color="#e08a1f", lw=1.0, label="Q")
-            ax.legend(loc="upper right", fontsize=7.5); grid(ax, "time (us)", "amplitude")
+            m = win(t)
+            trace(ax, t[m], bb.real[m], ACCENT, lw=1.0, label="I")
+            trace(ax, t[m], bb.imag[m], ACCENT2, lw=1.0, label="Q")
+            ax.plot(t[m], np.abs(bb[m]), color="#8a9bb0", lw=0.9, ls="--", label="|envelope|")
+            ax.set_xlim(W0, W1); shade(ax); leg(ax); grid(ax, "time (us)", "amplitude")
 
         def d_duc(ax):
             f0, p0 = spec_db(bb); f1, p1 = spec_db(duc)
-            ax.plot(f0, p0, color="#9fb0c0", lw=1.0, label="baseband (0 Hz)")
-            ax.plot(f1, p1, color=ACCENT, lw=1.1, label="after DUC (-2 MHz)")
-            ax.set_xlim(-4, 4); ax.set_ylim(-70, 3); ax.legend(loc="upper left", fontsize=7.2)
-            grid(ax, "offset (MHz)", "dBc")
+            ax.plot(f0, p0, color="#5b7187", lw=1.0, label="baseband (0 Hz)")
+            trace(ax, f1, p1, ACCENT, lw=1.1, label="after DUC (-2 MHz)")
+            ax.set_xlim(-4, 4); ax.set_ylim(-70, 3); leg(ax, "upper left"); grid(ax, "offset (MHz)", "dBc")
 
         def d_dac(ax):
-            m = 10 * bp.SPS; tt = np.linspace(0, t[m], 800)
-            ax.plot(np.arange(m) / bp.SPS, bb.real[:m], "o", ms=3, color="#9fb0c0", label="samples")
-            ax.plot(tt, np.interp(tt, np.arange(m) / bp.SPS, bb.real[:m]), color=ACCENT, lw=1.1, label="analog")
-            ax.legend(loc="upper right", fontsize=7.5); grid(ax, "time (us)", "I amplitude")
+            i0 = int((ps_us + 2) * bp.SPS); m = 10 * bp.SPS
+            ts = np.arange(i0, i0 + m) / bp.SPS - 2.0; tt = np.linspace(ts[0], ts[-1], 800)
+            ax.plot(ts, bb.real[i0:i0 + m], "o", ms=3, color="#5b7187", label="samples (8 per symbol)")
+            trace(ax, tt, np.interp(tt, ts, bb.real[i0:i0 + m]), ACCENT, lw=1.1, label="analog after DAC")
+            leg(ax); grid(ax, "time (us) - start of the payload", "I amplitude")
 
         def d_txmix(ax):
-            xs = np.linspace(fc - 4, fc + 4, 500); main = np.maximum(-3 * ((xs - fc) / 0.55) ** 2, -60)
-            ax.plot(xs, main, color=ACCENT, lw=1.2, label="Bluetooth signal")
+            f0, p0 = spec_db(bb)
+            trace(ax, fc + f0, p0, ACCENT, lw=1.1, label=f"{modname} packet at {fc:.0f} MHz")
             ax.axvline(fc + 2, color=MASK_C, ls="--", lw=1.0)
-            ax.text(fc + 2, -6, "LO leakage\n+2 MHz", color=MASK_C, fontsize=7.5, ha="center")
-            ax.set_ylim(-60, 4); ax.legend(loc="upper left", fontsize=7.5); grid(ax, "RF frequency (MHz)", "dB")
+            ax.text(fc + 2, -8, "LO leakage\n+2 MHz", color=MASK_C, fontsize=7.5, ha="center")
+            ax.set_xlim(fc - 4, fc + 4); ax.set_ylim(-70, 4); leg(ax, "upper left")
+            grid(ax, "RF frequency (MHz)", "dB")
 
         def d_pa(ax):
             env = np.abs(bb)
-            ax.plot(t, env * 0.3, color="#9fb0c0", lw=1.0, label="low TX gain")
-            ax.plot(t, env, color=ACCENT, lw=1.0, label="high TX gain")
-            ax.legend(loc="upper right", fontsize=7.5); grid(ax, "time (us)", "envelope")
+            ax.plot(t, env * 0.3, color="#5b7187", lw=1.0, label="low TX gain")
+            trace(ax, t, env, ACCENT, lw=1.0, label="high TX gain")
+            ax.set_xlim(-2, tot_us + 2); shade(ax, alpha=0.35); leg(ax); grid(ax, "time (us) - whole packet", "envelope")
 
         def d_cable(ax):
             f0, p0 = spec_db(bb)
-            ax.plot(f0, p0, color="#9fb0c0", lw=1.0, label="at TX port")
-            ax.plot(f0, p0 - 35, color=ACCENT, lw=1.0, label="after 35 dB pad")
+            ax.plot(f0, p0, color="#5b7187", lw=1.0, label="at TX port")
+            trace(ax, f0, p0 - 35, ACCENT, lw=1.0, label="after 35 dB pad")
             ax.axhline(-55, color=MASK_C, ls="--", lw=0.9)
-            ax.set_xlim(-4, 4); ax.set_ylim(-80, 3); ax.legend(loc="upper left", fontsize=7.2)
-            grid(ax, "offset (MHz)", "dB")
+            ax.set_xlim(-4, 4); ax.set_ylim(-80, 3); leg(ax, "upper left"); grid(ax, "offset (MHz)", "dB")
 
         def d_lna(ax):
-            m = int(min(60, t[-1]) * bp.SPS)
-            ax.plot(t[:m], rxp.real[:m] * 0.2, color="#9fb0c0", lw=1.0, label="weak")
-            ax.plot(t[:m], rxp.real[:m], color=ACCENT, lw=1.0, label="after LNA")
-            ax.legend(loc="upper right", fontsize=7.5); grid(ax, "time (us)", "amplitude")
+            m = win(t)
+            ax.plot(t[m], rxp.real[m] * 0.2, color="#5b7187", lw=1.0, label="weak, at the antenna port")
+            trace(ax, t[m], rxp.real[m], ACCENT, lw=1.0, label="after LNA")
+            ax.set_xlim(W0, W1); shade(ax); leg(ax); grid(ax, "time (us)", "amplitude")
 
         def d_rxmix(ax):
-            f, p = spec_db(rxp); ax.plot(f, p, color=ACCENT, lw=1.1)
-            ax.axvline(0, color="#9fb0c0", ls=":", lw=1.0); ax.axvline(foff / 1e6, color=MASK_C, ls="--", lw=1.0)
-            ax.text(foff / 1e6, -3, f"offset ~{foff/1e3:.0f} kHz\n(ICFT)", color=MASK_C, fontsize=7.5,
-                    ha="center", va="top")
+            f, p = spec_db(rxp); trace(ax, f, p, ACCENT, lw=1.1)
+            ax.axvline(0, color="#5b7187", ls=":", lw=1.0); ax.axvline(foff / 1e6, color=MASK_C, ls="--", lw=1.0)
+            ax.text(foff / 1e6, -3, f"offset ~{foff/1e3:.0f} kHz\n(ICFT)", color=MASK_C, fontsize=7.5, ha="center", va="top")
             ax.set_xlim(-0.6, 0.6); ax.set_ylim(-70, 3); grid(ax, "offset (MHz)", "dBc")
 
         def d_adc(ax):
-            m = 6 * bp.SPS; tt = np.linspace(0, t[m], 500)
-            ax.plot(tt, np.interp(tt, np.arange(m) / bp.SPS, rxp.real[:m]), color="#9fb0c0", lw=1.0, label="analog")
-            ax.vlines(np.arange(m) / bp.SPS, 0, rxp.real[:m], color=ACCENT, lw=0.9)
-            ax.plot(np.arange(m) / bp.SPS, rxp.real[:m], "o", ms=3.5, color=ACCENT, label="ADC samples")
-            ax.legend(loc="upper right", fontsize=7.5); grid(ax, "time (us)", "I amplitude")
+            i0 = int((ps_us + 2) * bp.SPS); m = 6 * bp.SPS
+            ts = np.arange(i0, i0 + m) / bp.SPS - 2.0; tt = np.linspace(ts[0], ts[-1], 500)
+            ax.plot(tt, np.interp(tt, ts, rxp.real[i0:i0 + m]), color="#5b7187", lw=1.0, label="analog")
+            ax.vlines(ts, 0, rxp.real[i0:i0 + m], color=ACCENT, lw=0.9)
+            ax.plot(ts, rxp.real[i0:i0 + m], "o", ms=3.5, color=LOGO, label="ADC samples")
+            leg(ax); grid(ax, "time (us) - start of the payload", "I amplitude")
 
         def d_ddc(ax):
             f0, p0 = spec_db(duc); f1, p1 = spec_db(rxp)
-            ax.plot(f0, p0, color="#9fb0c0", lw=1.0, label="received (-2 MHz)")
-            ax.plot(f1, p1, color=ACCENT, lw=1.1, label="after DDC (centred)")
-            ax.set_xlim(-4, 4); ax.set_ylim(-70, 3); ax.legend(loc="upper left", fontsize=7.2)
-            grid(ax, "offset (MHz)", "dBc")
+            ax.plot(f0, p0, color="#5b7187", lw=1.0, label="received (-2 MHz)")
+            trace(ax, f1, p1, ACCENT, lw=1.1, label="after DDC (centred)")
+            ax.set_xlim(-4, 4); ax.set_ylim(-70, 3); leg(ax, "upper left"); grid(ax, "offset (MHz)", "dBc")
 
         def d_demod(ax):
             if k == 1:
-                m = int(min(gfsk_us, 90) * bp.SPS)
-                ax.plot(t[1:m], ifr_rx[:m - 1], color="#9fb0c0", lw=0.9)
-                cen = (np.arange(min(60, len(allbits))) * bp.SPS + bp.SPS // 2); cen = cen[cen < m - 1]
-                ax.plot(t[cen], ifr_rx[cen - 1], "o", ms=4, color=ACCENT); ax.axhline(0, color=INK, lw=0.6)
-                grid(ax, "time (us)", "recovered freq (kHz)")
+                tr = np.arange(len(ifr_rx)) / bp.SPS - 2.0
+                m = win(tr)
+                ax.plot(tr[m], ifr_rx[m], color="#5b7187", lw=0.9)
+                ci = np.arange(int(W0), int(W1)); ci = ci[(ci >= 0) & (ci < len(onair))]
+                idx = (ci + 2) * bp.SPS + bp.SPS // 2; ok = idx < len(ifr_rx); ci, idx = ci[ok], idx[ok]
+                v = ifr_rx[idx]; dec = (v - foff / 1e3 > 0).astype(int)
+                ax.scatter(ci + 0.5, v, s=18, c=[ACCENT if d else ACCENT2 for d in dec], zorder=3)
+                for xx, d in zip(ci + 0.5, dec):
+                    ax.text(xx, 200, str(d), ha="center", fontsize=6.5, color=LOGO)
+                ax.axhline(foff / 1e3, color=INK, lw=0.6, ls=":")
+                ax.set_xlim(W0, W1); ax.set_ylim(-250, 235); shade(ax, ylab=-195)
+                grid(ax, "time (us)", "recovered frequency (kHz)")
             else:
                 c = r.get("const", np.array([]))
-                if len(c):
-                    ax.scatter(c.real, c.imag, s=6, color=ACCENT)
-                ax.add_patch(Circle((0, 0), 1.0, fill=False, ec=GRID))
-                ax.set_xlim(-1.6, 1.6); ax.set_ylim(-1.6, 1.6); ax.set_aspect("equal"); grid(ax, "I", "Q")
+                if len(c) > 2:
+                    d = c[1:] * np.conj(c[:-1]); d = d / (np.abs(d) + 1e-9)
+                    ax.scatter(d.real, d.imag, s=12, color=ACCENT, alpha=0.75, zorder=3, label="received symbols")
+                tbl = bp.DQPSK if k == 2 else bp.D8PSK
+                for bits_, stp in tbl.items():
+                    z = np.exp(1j * stp * np.pi / 4)
+                    ax.plot(z.real, z.imag, "x", color=MASK_C, ms=8, mew=1.5)
+                    ax.text(z.real * 1.32, z.imag * 1.32, "".join(map(str, bits_)) + f"\nx{used.get(stp, 0)}",
+                            ha="center", va="center", fontsize=7.2,
+                            color=LOGO if used.get(stp, 0) else "#4a5a6a")
+                ax.add_patch(Circle((0, 0), 1.0, fill=False, ec="#2a4258", ls="--"))
+                ax.set_xlim(-1.8, 1.8); ax.set_ylim(-1.8, 1.8); ax.set_aspect("equal")
+                grid(ax, "I", "Q")
 
         def d_decode(ax):
             fcorr = bp.inst_freq(rxp); tpl = bp.ac_template(LAP)
             srch = fcorr[: 60 * bp.SPS + len(tpl)] - np.median(fcorr[: 72 * bp.SPS])
             cc = np.correlate(srch, tpl, mode="valid")
-            ax.plot(np.arange(len(cc)) / bp.SPS, cc / (np.max(np.abs(cc)) + 1e-9), color=ACCENT, lw=1.0)
+            trace(ax, np.arange(len(cc)) / bp.SPS, cc / (np.max(np.abs(cc)) + 1e-9), ACCENT, lw=1.0)
             ax.axvline(np.argmax(cc) / bp.SPS, color=MASK_C, ls="--", lw=1.0)
-            ax.text(np.argmax(cc) / bp.SPS, 0.9, " access code", color=MASK_C, fontsize=8, va="top")
+            ax.text(np.argmax(cc) / bp.SPS, 0.9, " access code found", color=MASK_C, fontsize=8, va="top")
             ax.set_ylim(-0.6, 1.1); grid(ax, "time offset (us)", "sync correlation")
-            ax.text(0.98, -0.42, f"LT_ADDR {r.get('lt_addr','-')}  TYPE {r.get('type','-')}  LEN "
-                    f"{r.get('len','-')}  HEC {'OK' if r.get('hec_ok') else '-'}  CRC "
-                    f"{'OK' if r.get('crc_ok') else '-'}", transform=ax.transAxes, ha="right", fontsize=8,
-                    color=INK, bbox=dict(boxstyle="round", fc="#eef7ee" if r.get("crc_ok") else "#fdecec", ec=GRID))
+            dh = " ".join(f"{b:02X}" for b in (r.get("data") or b"")[:10])
+            ax.text(0.98, 0.05, f"LT_ADDR {r.get('lt_addr','-')}  TYPE {r.get('type','-')}  LEN {r.get('len','-')}  "
+                    f"HEC {'OK' if r.get('hec_ok') else '-'}  CRC {'OK' if r.get('crc_ok') else '-'}\n"
+                    f"payload {dh} ..  = {pat}", transform=ax.transAxes, ha="right", va="bottom", fontsize=8,
+                    color=INK, bbox=dict(boxstyle="round", fc="#0f2e1c" if r.get("crc_ok") else "#2e1010", ec=PANEL_E))
 
+        pat_note = {"11110000": "With 11110000 the frequency sits on flat plateaus at +/-160 kHz - that plateau is "
+                                "exactly what the Df1 deviation test measures.",
+                    "10101010": "With 10101010 the frequency flips every bit and never reaches the full +/-160 kHz - "
+                                "the Df2 test checks it still reaches at least 115 kHz.",
+                    "PRBS9": "With PRBS9 (pseudo-random) you see a mix of short and long runs - the realistic, "
+                             "noise-like case used for the bandwidth and adjacent-channel tests."}[pat]
+        edr_note = (f"With {pat} the payload data uses {len(used)} of the {npts} possible steps"
+                    if k > 1 else "")
         S = [
             (["pc_tx"], "Build the packet (bits)",
-             "The PC assembles the bit stream: a 72-bit ACCESS CODE (preamble + sync word from the device "
-             "address) for timing, an 18-bit HEADER sent 3x (FEC 1/3) with a HEC, then the PAYLOAD + CRC-16. "
-             "Everything on air is least-significant-bit first.", d_bits),
+             f"The PC assembles the on-air bit stream: a 72-bit ACCESS CODE (preamble + sync word from the device "
+             f"address) for timing, an 18-bit HEADER sent three times (FEC 1/3) with its HEC, then a "
+             f"{len(phh)}-bit payload header (LLID, FLOW, LENGTH = {n}), {n} bytes of {pat} data ({hexs} ..) and "
+             f"a CRC-16. " + ("Everything is GFSK, least-significant bit first." if k == 1 else
+                              f"For EDR the payload is not sent bit by bit: after a guard and a sync sequence it is "
+                              f"cut into groups of {k} bits, one group per {modname} symbol (orange).") +
+             " The bar is the whole packet; the stems zoom in around the payload start.", d_bits),
             (["mod"], f"Modulate ({modname})",
-             "Each bit becomes a waveform. BR is GFSK: bits are Gaussian-smoothed into a +/-160 kHz frequency "
-             "shift (1 = up, 0 = down). EDR keeps a GFSK header, then sends the payload as phase steps. All in "
-             "software; the board never sees bits.", d_mod),
+             ("Each bit becomes a frequency: Gaussian-smoothed and shifted +/-160 kHz (1 = up, 0 = down). " + pat_note)
+             if k == 1 else
+             (f"EDR keeps the access code and header in GFSK (grey line), then switches to phase modulation: every "
+              f"{k} payload bits choose one phase step (label = bit group). " +
+              ("pi/4-DQPSK only uses +/-pi/4 and +/-3pi/4 steps. " if k == 2 else "8DPSK uses all eight steps, "
+               "multiples of pi/4. ") + edr_note + "."), d_mod),
             (["usb_tx"], "Baseband I/Q over USB 3",
-             "The waveform is complex samples (I, Q) at 8 MS/s - 8 per symbol - sent to the FPGA over USB. "
-             "Still centred on 0 Hz, not yet at radio frequency.", d_iq),
+             "The waveform is a stream of complex samples (I and Q) at 8 MS/s - eight per symbol - sent to the FPGA. "
+             + ("GFSK keeps a constant envelope (dashed line): only the phase moves." if k == 1 else
+                "Look at the dashed envelope: GFSK is constant, but the EDR payload's amplitude moves with every "
+                "phase step (root-raised-cosine shaping)."), d_iq),
             (["duc"], "FPGA DUC: shift down 2 MHz",
-             "The FPGA slides the signal to -2 MHz so the mixer's LO leakage will land 2 MHz away from the "
-             "channel instead of in the middle of it.", d_duc),
+             "A digital up-converter in the FPGA slides the whole signal to -2 MHz, so that the analog mixer's "
+             "LO leakage later lands 2 MHz away from the channel instead of on top of the signal.", d_duc),
             (["dac"], "DAC + analog filter",
-             "The AD9361 converts the samples to a smooth analog voltage and filters away the sampling images.",
-             d_dac),
+             "The AD9361 turns the samples (dots, here at the start of the payload) into a smooth analog voltage "
+             "and filters out the images that sampling creates.", d_dac),
             (["txmix"], "Up-convert to 2.4 GHz",
-             "A mixer multiplies by the local oscillator to move the signal up to 2402 + n MHz. The LO sits "
-             "2 MHz above the channel, so its leakage falls outside the signal.", d_txmix),
+             f"A mixer multiplies by the local oscillator to move the packet up to {fc:.0f} MHz. This is the real "
+             f"spectrum of this {modname} packet; the LO sits 2 MHz above, so its leakage is outside the channel.",
+             d_txmix),
             (["pa"], "TX gain",
-             "A variable amplifier sets the transmit level. Each dB is ~1 dB at the receiver; too much clips "
-             "the RX ADC.", d_pa),
+             "A variable-gain amplifier sets the transmit power. " +
+             ("GFSK has a flat envelope across the whole packet." if k == 1 else
+              "Note the gap (guard) between the GFSK header and the EDR payload, and the payload's varying envelope - "
+              "the PA must stay linear for EDR.") + " Too much gain clips the receiver.", d_pa),
             (["cable"], "Cable + 30-40 dB attenuator",
-             "In loopback the TX feeds the RX through a cable and a 30-40 dB pad that protects the receiver "
-             "and sets a known loss - never connect TX to RX without it.", d_cable),
+             "In loopback the TX port feeds the RX port through a cable and an attenuator. The pad protects the "
+             "receiver and sets a known path loss - never connect TX straight to RX without it.", d_cable),
             (["lna"], "RX LNA + gain",
-             "On channel B the low-noise amplifier lifts the weak signal back up before digitising.", d_lna),
-            (["rxmix"], "Down-convert (carrier offset)",
-             "Back to baseband. TX and RX crystals differ slightly, so the carrier sits a little off 0 Hz - "
-             "the ICFT the analyzer measures.", d_rxmix),
+             "On the receive side a low-noise amplifier lifts the weak signal back up before it is digitised.", d_lna),
+            (["rxmix"], "Down-convert (carrier offset appears)",
+             "Back to baseband. TX and RX crystals never match exactly, so the carrier lands slightly off 0 Hz - the "
+             "initial carrier frequency offset (ICFT) that the VSA measures.", d_rxmix),
             (["adc"], "Filter + ADC (sampling)",
-             "A channel filter, then the ADC samples at 8 MS/s. The dots are the actual samples the PC sees.",
-             d_adc),
+             "A channel filter removes neighbouring channels, then the ADC samples at 8 MS/s. The dots are the actual "
+             "numbers the PC receives at the start of the payload.", d_adc),
             (["ddc"], "FPGA DDC: shift back +2 MHz",
-             "The FPGA undoes the transmit shift, re-centring the signal at 0 Hz, and sends it to the PC.", d_ddc),
+             "A digital down-converter undoes the transmit shift, re-centring the signal on 0 Hz before it goes to "
+             "the PC over USB.", d_ddc),
             (["demod"], "Demodulate",
-             ("For GFSK the PC reads the instantaneous frequency at each symbol centre (dots): + = 1, - = 0."
-              if k == 1 else
-              "For EDR the PC compares each symbol's phase with the previous one; each step is a group of bits, "
-              "so the points land on a ring.") + " This recovers the bits.", d_demod),
+             (f"The PC reads the frequency at each bit centre: above the carrier = 1 (blue), below = 0 (orange). "
+              f"The recovered bits spell out the payload: {pat}.") if k == 1 else
+             (f"The PC compares each symbol's phase with the previous one. The steps (blue dots) land on the "
+              f"{modname} points (red x), each one a group of {k} bits. The xN under each point counts the payload-"
+              f"data symbols that use it: with {pat} the data uses {len(used)} of the {npts} points (the other dots "
+              f"come from the sync word, payload header and CRC)."), d_demod),
             (["demod", "meas"], "Decode + measure",
-             "The PC correlates the known access code to find the packet start, checks the header HEC and "
-             "payload CRC, and computes the measurements (offset, drift, deviation/DEVM, bandwidth, ACP).",
+             "The PC correlates the known access code to find the exact packet start, checks the header HEC and the "
+             f"payload CRC-16, and recovers the payload ({pat}). The same decoded bits feed the transmitter "
+             "measurements the VSA reports: carrier offset and drift, deviation, bandwidth and adjacent-channel power.",
              d_decode),
         ]
         return S
 
     def render():
         keys, title, cap, draw = st["stages"][st["step"]]
-        axstage.clear(); axstage.set_facecolor(PANEL)
+        axstage.clear(); axstage.set_aspect("auto"); axstage.set_facecolor(PANEL)
         for s in axstage.spines.values():
-            s.set_edgecolor(GRID)
+            s.set_edgecolor(PANEL_E)
         draw(axstage)
-        axstage.set_title(f"Step {st['step']+1}/{len(st['stages'])}  —  {title}", fontsize=10.5,
-                          color=INK, loc="left", weight="bold")
-        cap_txt.set_text(textwrap.fill(cap, 96)); highlight(keys)
+        axstage.set_title(f"Step {st['step']+1}/{len(st['stages'])}  -  {title}   [{st['mode'].split('(')[0].strip()}, "
+                          f"{st['pattern']}]", fontsize=10.2, color=LOGO, loc="left", weight="bold")
+        cap_txt.set_text(textwrap.fill(cap, 100)); highlight(keys)
         set_status("SLOW-MO", ACCENT); fig.canvas.draw_idle()
 
     def nav(d):
         st["step"] = int(np.clip(st["step"] + d, 0, len(st["stages"]) - 1)); render()
 
-    def rebuild():
-        st["stages"] = build_stages(); st["step"] = 0; render()
+    def rebuild(keep_step=True):
+        st["stages"] = build_stages()
+        if not keep_step:
+            st["step"] = 0
+        st["step"] = min(st["step"], len(st["stages"]) - 1)
+        render()
 
     def toggle_play(_=None):
         st["play"] = not st["play"]; b_play.label.set_text("Pause" if st["play"] else "Play")
@@ -765,6 +1237,7 @@ def build_walkthrough():
             st["t_next"] = time.time() + 1.7
 
     P["on_show"] = on_show; P["update"] = update; P["nav"] = nav; P["toggle_play"] = toggle_play
+    P["rebuild"] = rebuild
     return P
 
 
@@ -803,24 +1276,26 @@ def sn_sim(kind, ch, n, fs):
 
 def build_sniffer():
     P = {"axes": [], "texts": []}
-    axd = panel_axes([0.012, 0.64, 0.976, 0.26]); P["axes"].append(axd)
+    axd = panel_axes([0.012, 0.62, 0.976, 0.25]); P["axes"].append(axd)
     boxes, vals = sniffer_diagram(axd)
     axs = panel_axes([0.05, 0.40, 0.42, 0.20]); P["axes"].append(axs)
     sline, = axs.plot([], [], lw=0.8, color=ACCENT); axs.set_ylabel("dB (peak hold)", fontsize=8.5)
-    axs.grid(alpha=0.5, color=GRID); axs.tick_params(labelsize=8)
+    axs.grid(alpha=0.4, color=GRID); dark_ax(axs)
     axw = panel_axes([0.05, 0.28, 0.42, 0.10]); P["axes"].append(axw)
     WF = 70; wf = np.full((WF, 1024), -100.0)
-    wimg = axw.imshow(wf, aspect="auto", cmap="viridis"); axw.set_yticks([])
-    axw.set_xlabel("Frequency (MHz)", fontsize=8.5); axw.tick_params(labelsize=8)
+    wimg = axw.imshow(wf, aspect="auto", cmap="magma"); axw.set_yticks([])
+    axw.set_xlabel("Frequency (MHz)", fontsize=8.5); axw.tick_params(labelsize=8, colors=SUBINK)
     axdev = fig.add_axes([0.52, 0.30, 0.46, 0.30]); axdev.axis("off"); P["axes"].append(axdev)
     dev_txt = axdev.text(0, 1, "", va="top", family="monospace", fontsize=8.3, color=INK)
     axlog = fig.add_axes([0.03, 0.04, 0.66, 0.20]); axlog.axis("off"); P["axes"].append(axlog)
     log_txt = axlog.text(0, 1, "", va="top", family="monospace", fontsize=8, color=INK)
-    lab = fig.text(0.72, 0.26, "SNIFFER (receive only)", fontsize=10.5, weight="bold", color=INK); P["texts"].append(lab)
-    axmode = fig.add_axes([0.72, 0.13, 0.26, 0.12], facecolor=PANEL); r_mode = RadioButtons(axmode, list(SN_MODES), active=1)
-    axg = fig.add_axes([0.78, 0.09, 0.19, 0.022]); s_g = Slider(axg, "RX gain", 0, 76, valinit=SN["gain"])
+    lab = fig.text(0.72, 0.26, "SNIFFER (receive only)", fontsize=10.5, weight="bold", color=LOGO); P["texts"].append(lab)
+    axmode = fig.add_axes([0.72, 0.13, 0.26, 0.12], facecolor=PANEL); r_mode = RadioButtons(axmode, list(SN_MODES), active=1, activecolor=ACCENT)
+    _style_radio(r_mode, axmode)
+    axg = fig.add_axes([0.78, 0.09, 0.19, 0.022]); s_g = Slider(axg, "RX gain", 0, 76, valinit=SN["gain"]); _style_slider(s_g)
     axclr = fig.add_axes([0.72, 0.045, 0.1, 0.035]); b_clr = Button(axclr, "Clear")
-    tip = fig.text(0.84, 0.085, "", fontsize=8, color="#444", va="top"); P["texts"].append(tip)
+    _style_button(b_clr)
+    tip = fig.text(0.84, 0.085, "", fontsize=8, color=SUBINK, va="top"); P["texts"].append(tip)
     P["axes"] += [axmode, axg, axclr]
     P["widgets"] = [r_mode, s_g, b_clr]
     P["widget_axes"] = [axmode, axg, axclr]
@@ -853,7 +1328,7 @@ def build_sniffer():
     def on_show():
         if not SIM:
             radio.capture(SN_RATE[SN_MODES[SN["mode"]][0]], SN_MODES[SN["mode"]][1],
-                          SN_LO[SN_MODES[SN["mode"]][0]], SN["gain"], 4096)  # pre-tune
+                          SN_LO[SN_MODES[SN["mode"]][0]], SN["gain"], 4096)
 
     def update():
         kind, fc, ch = SN_MODES[SN["mode"]]; fs = SN_RATE[kind]
@@ -866,6 +1341,7 @@ def build_sniffer():
         fr = (np.fft.fftshift(np.fft.fftfreq(nf, 1 / fs)) + fc) / 1e6
         sline.set_data(fr, p); axs.set_xlim(fr[0], fr[-1])
         axs.set_ylim(np.median(p) - 10, max(np.median(p) + 40, np.max(p) + 3))
+        axs.set_facecolor(PANEL)
         wf[1:] = wf[:-1]; wf[0] = p; wimg.set_data(wf); wimg.set_clim(np.median(p) - 5, np.median(p) + 35)
         wimg.set_extent([fr[0], fr[-1], WF, 0])
         bursts = bs.find_bursts(x, fs); SN["stats"]["bursts"] += len(bursts)
@@ -892,7 +1368,7 @@ def build_sniffer():
                     r["ch"] = chn; SN["stats"]["classic"] += 1; record(r)
         stv = SN["stats"]; el = max(1e-3, time.time() - stv["t0"])
         axs.set_title(f"{SN['mode']}  bursts {stv['bursts']}  BLE ok {stv['ble_ok']} (fail {stv['ble_bad']})"
-                      f"  Classic {stv['classic']}  Wi-Fi {stv['wifi']}", fontsize=8.5, color=INK)
+                      f"  Classic {stv['classic']}  Wi-Fi {stv['wifi']}", fontsize=8.5, color=LOGO)
         devs = sorted(SN["devices"].items(), key=lambda kv: -kv[1]["n"])[:14]
         hdr = f"{'DEVICE (BLE addr / Classic LAP)':32s} {'pkts':>5s} {'RSSI':>6s}  {'type':14s} name/mfr"
         rows = [hdr, "-" * len(hdr)]
@@ -916,10 +1392,13 @@ def build_sniffer():
     return P
 
 
+
 # ================================================================== assemble + tab switching
 PANELS["wk"] = build_walkthrough()
-PANELS["an"] = build_analyzer()
+PANELS["an"] = build_vsa()
+PANELS["vg"] = build_vsg()
 PANELS["sn"] = build_sniffer()
+refresh_lb_buttons()
 
 
 def show_panel(P, vis):
@@ -927,8 +1406,6 @@ def show_panel(P, vis):
         a.set_visible(vis)
     for t in P.get("texts", []):
         t.set_visible(vis)
-    # Interactive widgets (sliders, radios, buttons) keep drawing even with their axes hidden,
-    # so park hidden panels' widget axes off-canvas and restore them on show.
     for a in P.get("widget_axes", []):
         if not hasattr(a, "_home_pos"):
             a._home_pos = a.get_position()
@@ -945,7 +1422,7 @@ def switch_tab(name):
     for k, b in tab_btns.items():
         b.color = TAB_ON if k == name else TAB_OFF
         b.ax.set_facecolor(TAB_ON if k == name else TAB_OFF)
-        b.label.set_color("white" if k == name else INK)
+        b.label.set_color("#04070c" if k == name else INK)
     PANELS[name].get("on_show", lambda: None)()
     fig.canvas.draw_idle()
 
@@ -954,6 +1431,7 @@ for key in list(PANELS):
     show_panel(PANELS[key], False)
 tab_btns["wk"].on_clicked(lambda e: switch_tab("wk"))
 tab_btns["an"].on_clicked(lambda e: switch_tab("an"))
+tab_btns["vg"].on_clicked(lambda e: switch_tab("vg"))
 tab_btns["sn"].on_clicked(lambda e: switch_tab("sn"))
 
 
@@ -965,20 +1443,98 @@ def on_key(e):
             PANELS["wk"]["nav"](-1)
         elif e.key == " ":
             PANELS["wk"]["toggle_play"]()
-    if e.key in ("1", "2", "3"):
-        switch_tab(["wk", "an", "sn"][int(e.key) - 1])
+    if e.key in ("1", "2", "3", "4"):
+        switch_tab(["wk", "an", "vg", "sn"][int(e.key) - 1])
 
 
 fig.canvas.mpl_connect("key_press_event", on_key)
 
+
+# ---- TX thread: streams the VSG sequence only while LOOPBACK is ON and the VSA or VSG tab is open ----
+def tx_thread():
+    tx = radio.tx_stream(); md = radio.tmd
+    streaming, key_cur, buf = False, None, None
+    while running:
+        try:
+            want = LB["on"] and active in ("an", "vg")
+            if not want:
+                if streaming:
+                    md.start_of_burst = False; md.end_of_burst = True
+                    tx.send(np.zeros((1, 100), np.complex64), md); streaming = False
+                time.sleep(0.05)
+                continue
+            key = (VG["ch_i"], VG["mode"], VG["txg"])
+            if key != key_cur or buf is None:
+                b, _ = bg.br_sequence(VG["mode"])
+                buf = b.reshape(1, -1).astype(np.complex64)
+                radio.set_tx_lb(vg_freq(), VG["txg"])
+                key_cur = key
+            md.start_of_burst = not streaming; md.end_of_burst = False; md.has_time_spec = False
+            tx.send(buf, md); streaming = True
+        except Exception as ex:
+            print("TX error:", repr(ex)); streaming = False; time.sleep(0.5)
+
+
 if not SIM:
     threading.Thread(target=tx_thread, daemon=True).start()
 
-# start on the Walkthrough tab (no board needed)
+
+# ================================================================== selftest / main loop
+def render_tab_png(name, path, n_updates=3):
+    switch_tab(name) if active != name else PANELS[name]["on_show"]()
+    show_panel(PANELS[name], True)
+    for _ in range(n_updates):
+        PANELS[name]["update"]()
+    fig.canvas.draw()
+    fig.savefig(path, dpi=92, facecolor=FIG_BG)
+    print("wrote", path)
+
+
+if SELFTEST:
+    outdir = os.path.join(HERE, "selftest")
+    os.makedirs(outdir, exist_ok=True)
+    show_panel(PANELS["wk"], True)
+    stw = PANELS["wk"]["st"]
+    for mi, mode in enumerate(bp.MODES):
+        for pat in bp.PATTERNS:
+            stw["mode"], stw["pattern"] = mode, pat
+            for step in (0, 1, 12):
+                stw["step"] = step
+                PANELS["wk"]["rebuild"]()
+                fig.canvas.draw()
+                fig.savefig(os.path.join(outdir, f"1_sim_m{mi}_{pat}_s{step + 1}.png"), dpi=80, facecolor=FIG_BG)
+    print("simulation images done")
+    for i, m in enumerate(bg.BR_PAYLOAD_MODES):
+        VG["mode"] = m; STATS.reset()
+        render_tab_png("vg", os.path.join(outdir, f"3_vsg_{i}.png"), 1)
+        render_tab_png("an", os.path.join(outdir, f"2_vsa_{i}.png"), 5)
+        print("   ", m, STATS.counts(), [(nm, v, ok) for _, nm, v, _, ok in STATS.summary(39)])
+    VG["mode"] = bg.BR_PAYLOAD_MODES[0]; STATS.reset()
+    SWEEP["run"] = True
+    render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_mid.png"), 5)
+    print("    ACP sweep (mid):", STATS.sweep["eval"])
+    VG["ch_i"] = 1; STATS.reset(); SWEEP.update(run=True)                 # spec ACP channel 3
+    render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_ch3.png"), 4)
+    print("    ACP sweep (ch 3):", STATS.sweep["eval"])
+    VG["ch_i"] = 0; STATS.reset(); SWEEP["view"] = "spectrum"            # ch 0: nearby traffic flag
+    render_tab_png("an", os.path.join(outdir, "2_vsa_ch0_interference.png"), 6)
+    print("    ch 0 interference flags:", STATS.intf)
+    VG["ch_i"] = bg.BR_DEFAULT_CH
+    VG["mode"] = bg.BR_PAYLOAD_MODES[0]
+    LB["on"] = False; STATS.reset(); refresh_lb_buttons()
+    render_tab_png("an", os.path.join(outdir, "2_vsa_loopback_off.png"), 2)
+    LB["on"] = True; refresh_lb_buttons()
+    render_tab_png("sn", os.path.join(outdir, "4_sniffer.png"))
+    print("SELFTEST DONE ->", outdir)
+    sys.exit(0)
+
+
+# start on the Simulation tab (no board needed)
 show_panel(PANELS["wk"], True)
 for k, b in tab_btns.items():
     on = k == "wk"
-    b.color = TAB_ON if on else TAB_OFF; b.ax.set_facecolor(b.color); b.label.set_color("white" if on else INK)
+    b.color = TAB_ON if on else TAB_OFF; b.ax.set_facecolor(b.color)
+    b.label.set_color("#04070c" if on else INK)
 PANELS["wk"]["on_show"]()
 
 maximize_window()
@@ -990,12 +1546,12 @@ while plt.fignum_exists(fig.number):
         PANELS[active]["update"]()
     except Exception as e:
         set_status("ERROR", FAIL_C)
-        print("update error:", e)
+        print("update error:", repr(e))
     now = time.time()
     if now - last_snap > 8:
         fig.savefig(SNAP, dpi=85, facecolor=FIG_BG); last_snap = now
     fig.canvas.draw_idle()
     plt.pause(0.12)
 running = False
-AS["tx_on"] = False
+LB["on"] = False
 time.sleep(0.2)
