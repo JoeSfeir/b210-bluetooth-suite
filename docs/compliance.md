@@ -26,7 +26,7 @@ Newer RF.TS revisions renumber the tests (e.g. RF/TRM/CA/BV-07-C) but keep these
 | TRM/CA/03 | Power control | **Not implemented** | power-control stepping + absolute power |
 | TRM/CA/04 | Frequency range (band-edge emissions) | **Not implemented** | absolute power, wide sweep |
 | TRM/CA/05 | 20 dB bandwidth | **Compliant** (DH1-only transmitter) | longest packet once DH3/DH5 exist |
-| TRM/CA/06 | Adjacent channel power | **Procedure compliant, limits relative** | absolute dBm; 2 vs 10 sweeps |
+| TRM/CA/06 | Adjacent channel power | **Procedure compliant, limits relative** | absolute dBm; 2 vs 10 sweeps; ch M+3/M+4 at ~−40 dBc after CAL (open) |
 | TRM/CA/07 | Modulation characteristics | **Compliant** (DH1-only transmitter) | longest packet once DH3/DH5 exist |
 | TRM/CA/08 | Initial carrier frequency tolerance | **Compliant except hopping** | hopping ON not supported |
 | TRM/CA/09 | Carrier frequency drift | **Compliant for DH1, hopping off** | DH3/DH5 (±40 kHz), hopping ON |
@@ -63,8 +63,11 @@ Gaps: limits are relative because the board is not power-calibrated; 2 instead o
 raised). Receiver image: for each tuning the RX LO is placed on the side away from the transmitter, so
 the RX image of the transmitter never lands in view — verified in emulation: with a deliberately poor
 image rejection, the wrong side gives false failures (−31 dBc at ch 33/34/46/47) and the chosen side
-does not. The B210's own **TX LO leakage** lands 4.25 MHz above the TX channel (channel M + 4); it is a
-real emission of this transmitter and is reported as such.
+does not. The B210's own **TX LO leakage** lands 4.25 MHz above the TX channel (channel M + 4) and its
+**TX IQ image** 8.5 MHz above (channels M + 8/9); both are real emissions of this transmitter and are
+reported as such. The **CAL** button pre-corrects both in software (see `manual.md`): on the real board leakage went
+from −40 to −66…−76 dBc and the image from −50 to −68…−81 dBc. Live sweep after CAL (TX ch 39): |M−N| = 2
+−56.8 dBc; |M−N| ≥ 3 worst −48.8 dBc plus two exceptions at ~−40 dBc on ch 42/43, not yet explained.
 
 ### TRM/CA/07 — Modulation characteristics
 | | Specification | Implementation |
@@ -132,7 +135,7 @@ Gaps: DH3/DH5; hopping.
 5. Decode; rebuild the ideal waveform from the decoded bits for FSK error; RF.TS measurements per pattern.
 6. Spectrum: 10 kHz-RBW frames per burst (peak hold + average); ACP as 1 MHz band powers.
 
-Auto RX gain keeps the ADC peak near −8 dBFS and skips clipped captures.
+Auto RX gain keeps the ADC peak between −18 and −7 dBFS and skips clipped captures.
 
 ---
 
@@ -151,8 +154,8 @@ Auto RX gain keeps the ADC peak near −8 dBFS and skips clipped captures.
 ## Next steps toward fuller compliance
 
 1. DH3 / DH5 packets (longest packet for CA/05 and CA/07; all types for CA/09 with ±40 kHz).
-2. CAL procedure: gain map / operating point, IQ and LO-leakage correction; optional absolute power anchor
-   → CA/01, CA/02, CA/04 and absolute ACP.
+2. ~~CAL procedure~~ done (TX LO-leakage and IQ correction, flatness, gain linearity, noise floor).
+   Still needed: one absolute power anchor → CA/01, CA/02, CA/04 and absolute ACP.
 3. Optional: 10 sweeps per ACP tuning; hopping with timed commands; external 10 MHz reference.
 4. Then EDR (CA/10 – CA/13: relative power, DEVM / frequency stability, differential phase encoding,
    in-band spurious) and LE (RF-PHY.TS).

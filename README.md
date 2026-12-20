@@ -11,6 +11,9 @@ simulation that steps a packet through the radio block by block.
 **New here? Read the [manual](docs/manual.md)** — how the B210 works, and its limits on noise figure,
 real-time capture and calibration.
 
+Loopback self-calibration on the real board (**CAL** button): TX LO leakage −40 → −66…−76 dBc, IQ image
+−50 → −68…−81 dBc. See the [manual](docs/manual.md#the-cal-button-loopback-self-calibration).
+
 > ⚠️ **Not a certified instrument.** Measurements are indicative only — the B210 is not
 > calibrated against reference equipment, and absolute power is shown relative to the carrier
 > (dBc), not in dBm. Use it to learn and to get in the right ballpark, not for compliance testing.
@@ -27,7 +30,7 @@ One window, four tabs (click the tab, or press `1` / `2` / `3` / `4`):
 | Tab | What it does | Needs the board? |
 |-----|--------------|------------------|
 | **Simulation** | Steps one packet through all 14 blocks of the radio in slow motion, with a plain-language caption and the active hardware block highlighted. Every step is rebuilt from the actual packet, so changing the standard (BR / EDR 2M / EDR 3M) or the payload (PRBS9 / 11110000 / 10101010) visibly changes the bits, the modulation, the I/Q, the spectrum and the demodulation. | No |
-| **VSA** | Analyser. It **follows the VSG automatically** — nothing to set — and runs the Bluetooth RF test-spec (RF.TS) transmitter tests on every received packet, with auto RX gain, a dynamic-range indicator, an interference flag and a demodulation table (sync, header, HEC, payload, CRC, packet error rate, bit errors). **ACP sweep** measures every channel across the band. | Yes (or `--sim`) |
+| **VSA** | Analyser. It **follows the VSG automatically** — nothing to set — and runs the Bluetooth RF test-spec (RF.TS) transmitter tests on every received packet, with auto RX gain, a dynamic-range indicator, an interference flag and a demodulation table (sync, header, HEC, payload, CRC, packet error rate, bit errors). **ACP sweep** measures every channel across the band; **CAL** self-calibrates the loopback (TX LO leakage and IQ image correction, gain flatness, noise floor). | Yes (or `--sim`) |
 | **VSG** | Generator. BR DH1 packets (27-byte payload, test mode) with only three settings: channel (the RF.TS test channels 0 / 3 / 39 / 75 / 78), payload (AUTO cycles the three test patterns, or one pattern) and TX level — plus the **LOOPBACK** button. | No to view; board + LOOPBACK to transmit |
 | **Sniffer** | Receive-only capture of real Bluetooth around you: BLE advertising (ch 37/38/39) and Classic. Live spectrum, waterfall, device table and packet log. | Yes (or `--sim`) |
 
@@ -119,13 +122,13 @@ bt_gen.py                BR DH1 RF.TS test engine + loopback DSP; generators for
                          LE 1M/2M, LE Coded, Channel Sounding (next steps)
 bt_phy.py                Bluetooth BR/EDR physical layer (build + analyse packets)
 bt_sniff.py              BLE + Classic receive / decode library
-b210_cal.py              Calibration helper (reads b210_cal.json if present)
+b210_cal.py              Loopback self-calibration (CAL) + stored corrections (b210_cal.json)
 
 launchers/               Windows .bat launchers (live + simulation)
 docs/manual.md           How the radio works; NF, real-time and calibration limits
 docs/compliance.md       Bluetooth RF test spec vs this implementation, test by test
 docs/overview.md         How the code fits together
-docs/images/             Screenshot and setup photo
+docs/images/             Live screenshots (VSA, CAL, ACP sweep) and setup photo
 requirements.txt         Python dependencies (UHD via conda)
 LICENSE                  MIT
 ```

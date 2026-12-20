@@ -408,6 +408,20 @@ LB_RX_RATE, LB_LO_OFF = 16e6, 4.25e6
 _LB_FIR = signal.firwin(161, 3.45e6, fs=LB_RX_RATE, window=("kaiser", 9.0))
 
 
+LB_TX_RATE = 16e6
+
+
+def lb_tx16(buf8):
+    """Loopback TX buffer at 16 MS/s, centred on the TX LO: the 8 MS/s sequence is up-sampled
+    (FFT, exactly periodic so the loop has no seam) and moved to -4.25 MHz in software, so the TX LO
+    sits 4.25 MHz above the channel and every sample reaching the DAC passes through our code -
+    which is what lets CAL pre-correct the LO leakage and the IQ image."""
+    buf8 = np.asarray(buf8, np.complex64)
+    x = signal.resample(buf8, 2 * len(buf8))
+    n = np.arange(len(x))
+    return (x * np.exp(-2j * np.pi * LB_LO_OFF / LB_TX_RATE * n)).astype(np.complex64)
+
+
 def lb_decimate(x16):
     """16 -> 8 MS/s. The board's own LO leakage sits at +4.25 MHz and is removed here."""
     y = signal.upfirdn(_LB_FIR, np.asarray(x16, np.complex64), up=1, down=2)

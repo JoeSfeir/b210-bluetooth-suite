@@ -45,10 +45,8 @@ import bt_gen as bg
 
 if not SIM:
     import uhd
-try:
-    from b210_cal import corrected
-except Exception:
-    corrected = lambda f: f
+import b210_cal as bcal
+corrected = bcal.corrected
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SNAP = os.path.join(HERE, "b210_suite.png")
@@ -72,7 +70,12 @@ class Radio:
         self.usrp = uhd.usrp.MultiUSRP("type=b200,num_recv_frames=1000,num_send_frames=256")
         self.usrp.set_rx_antenna("RX2", 1)
         self.usrp.set_tx_antenna("TX/RX", 0)
-        self.usrp.set_tx_rate(RATE, 0)
+        self.usrp.set_tx_rate(bg.LB_TX_RATE, 0)
+        for fn in ("set_rx_dc_offset", "set_rx_iq_balance"):      # AD9361 automatic RX corrections
+            try:
+                getattr(self.usrp, fn)(True, 1)
+            except Exception:
+                pass
         self.rx = None
         self.rmd = uhd.types.RXMetadata()
         self.cur = (None, None, None, None)
@@ -80,6 +83,7 @@ class Radio:
         self.tx = None
         self.tmd = uhd.types.TXMetadata()
         self.tx_cur = (None, None)
+        self.tx_dsp = None
 
     def _ensure_rx(self, rate, freq, lo_off, gain):
         if self.rx is None:
@@ -120,18 +124,34 @@ class Radio:
             self.tx = self.usrp.get_tx_stream(st)
         return self.tx
 
-    # ---- loopback: LO placed 4.25 MHz away so the board's own LO leakage is out of band ----
-    def set_tx_lb(self, freq, gain):
-        if self.tx_cur[0] != freq:
-            self.usrp.set_tx_rate(RATE, 0)
+    # ---- loopback TX: the LO sits 4.25 MHz above the channel; the offset is made in software
+    #      (bt_gen.lb_tx16), so every DAC sample passes through our code and CAL can pre-correct it ----
+    def set_tx_lo(self, f_lo, gain):
+        if self.tx_cur[0] != f_lo:
+            self.usrp.set_tx_rate(bg.LB_TX_RATE, 0)
             try:
                 self.usrp.set_tx_bandwidth(20e6, 0)
             except Exception:
                 pass
-            self.usrp.set_tx_freq(uhd.types.TuneRequest(corrected(freq), bg.LB_LO_OFF), 0)
+            # LO exactly where asked and NO digital (DSP) shift: with UHD's default policy the few-Hz
+            # synthesizer error is made up by a DSP shift that rotates our samples against the LO's own
+            # leakage, which makes the CAL corrections drift in phase (seen live: ~1 Hz).
+            tr = uhd.types.TuneRequest(corrected(f_lo))
+            try:
+                pol = uhd.types.TuneRequestPolicy
+                tr.rf_freq_policy, tr.rf_freq = pol.manual, corrected(f_lo)
+                tr.dsp_freq_policy, tr.dsp_freq = pol.manual, 0.0
+            except Exception as ex:
+                print("TX tune policy not set:", repr(ex))
+            res = self.usrp.set_tx_freq(tr, 0)
+            try:
+                self.tx_dsp = float(res.actual_dsp_freq)
+                print(f"TX LO {f_lo / 1e6:.2f} MHz: actual {res.actual_rf_freq:.1f} Hz, DSP shift {self.tx_dsp:.3f} Hz")
+            except Exception:
+                pass
         if self.tx_cur[1] != gain:
             self.usrp.set_tx_gain(gain, 0)
-        self.tx_cur = (freq, gain)
+        self.tx_cur = (f_lo, gain)
 
     def capture_lb(self, freq, gain, n8, lo_sign=1):
         """RX at 16 MS/s with the LO 4.25 MHz above (lo_sign=+1) or below (-1), then decimate to
@@ -442,6 +462,29 @@ SWEEP = {"run": False, "view": "spectrum"}
 VA = {"rxg": 40.0, "auto": True, "peak": None, "dr": None, "clip": False}
 STATS = bg.BRStats()
 LB_BUTTONS = []
+# CAL: loopback self-calibration (b210_cal.py). Corrections are used only when measured this session
+# or when stored ones pass a quick check on this power-up (the AD9361 recalibrates at start-up).
+CAL = {"res": None, "src": None, "ok": False, "ver": 0, "run": False, "verify": False, "msg": "",
+       "override": False, "txbuf": None, "tx_f": None, "tx_seq": 0, "tx_ack": 0}
+if not SIM:
+    _stored = bcal.load_cal().get("loopback")
+    if _stored and _stored.get("points") and "captures_per_reading" in _stored:   # older format: unreliable
+        CAL.update(res=_stored, src="file", verify=True, msg=f"CAL from {_stored.get('time', '?')}: checking...")
+_TXC = {"key": None, "buf": None}
+
+
+def cal_corr(ch):
+    return bcal.corrections_for(CAL["res"], ch) if CAL["ok"] else (0j, 0j)
+
+
+def vsg_tx16():
+    """The loopback TX buffer at 16 MS/s (LO-centred), with the CAL corrections applied."""
+    key = (VG["ch_i"], VG["mode"], CAL["ok"], CAL["ver"])
+    if key != _TXC["key"]:
+        ch = bg.BR_CHANNELS[VG["ch_i"]][1]
+        _TXC["buf"] = bcal.apply(bg.lb_tx16(bg.br_sequence(VG["mode"])[0]), *cal_corr(ch))
+        _TXC["key"] = key
+    return _TXC["buf"]
 
 
 def vg_freq():
@@ -480,64 +523,178 @@ def make_lb_button(rect):
     return ax, b
 
 
-def lb_emulate(n8):
-    """SIM: the VSG sequence through an emulated board loopback (TX level, 20 dB pad, RX gain,
-    crystal offset, phase noise, receiver noise, the LO leakage tone and ADC clipping) and then the
-    exact same 16 -> 8 MS/s decimator the live path uses."""
-    if LB["on"]:
-        buf, _ = bg.br_sequence(VG["mode"])
-        buf = np.roll(buf, -int(rng.integers(len(buf))))
-        tx = np.tile(buf, int(np.ceil(n8 / len(buf))) + 1)[:n8] / 0.6
+# ---- SIM: an emulated B210 in loopback. The transmitter has LO leakage and an IQ image (around the
+#      spec's SSB -35 / LO -45 dBc, varying across the band) that the CAL corrections act on.
+def simb_imperf(f_lo):
+    ch = (f_lo - 2402e6 - bg.LB_LO_OFF) / 1e6
+    nu = 10 ** (-35 / 20) * np.exp(1j * (0.4 + 0.01 * ch))
+    c = bcal.TONE_A * 10 ** (-45 / 20) * np.exp(1j * (1.1 - 0.02 * ch))
+    return nu, c, 10 ** (1.0 * np.sin(ch / 15) / 20)            # + TX->RX gain ripple across the band
+
+
+def fft_move(y, p, fs=16e6, keep=7.5e6, delay=0.0):
+    """Shift y by p Hz (and delay by `delay` samples) without wrap-around: what lands outside
+    +/-keep (the receiver's analogue band) is dropped."""
+    n = len(y); Y = np.fft.fft(y); f = np.fft.fftfreq(n, 1 / fs)
+    if delay:
+        Y = Y * np.exp(-2j * np.pi * f * delay / fs)
+    nf = f + p; ok = np.abs(nf) < keep
+    out = np.zeros(n, complex); out[np.round(nf[ok] * n / fs).astype(int) % n] = Y[ok]
+    return np.fft.ifft(out)
+
+
+def sim_rx(s16, f_lo, rx_center, lo_dc, A, rx_img_db=-55.0, delay=0.0, off_hz=0.0, extra=None):
+    """DAC samples s16 (TX LO at f_lo) -> what the receiver centred on rx_center delivers."""
+    n = len(s16); t = np.arange(n) / bg.LB_RX_RATE
+    if s16 is not None and np.any(s16):
+        nu, c, gr = simb_imperf(f_lo)
+        y = A * gr * fft_move(s16 + nu * np.conj(s16) + c, f_lo - rx_center, delay=delay)
     else:
-        tx = np.zeros(n8, np.complex64)
-    x16 = frac_delay(sps.resample_poly(tx, 2, 1), rng.uniform(0, 2))
-    n = len(x16); t = np.arange(n) / bg.LB_RX_RATE
-    A = 10 ** ((VG["txg"] + VA["rxg"] - 105) / 20)
-    off = 6e3 + 1.5e3 * np.sin(time.time() / 9)
+        y = np.zeros(n, complex)
+    if off_hz:
+        y = y * np.exp(1j * (2 * np.pi * off_hz * t + np.cumsum(rng.standard_normal(n)) * 3e-4))
+    if extra is not None:
+        y = y + extra
+    y = y + 10 ** (rx_img_db / 20) * fft_move(np.conj(y), 2 * lo_dc)
+    y = y + max(A, 0.05) * 0.03 * np.exp(2j * np.pi * lo_dc * t)
+    nstd = 10 ** ((VA["rxg"] - 95) / 20) + 3e-4
+    y = y + nstd / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    return np.clip(y.real, -1, 1) + 1j * np.clip(y.imag, -1, 1)
+
+
+def _sim_seg(n):
+    s = vsg_tx16()
+    s = np.roll(s, -int(rng.integers(len(s))))
+    return np.resize(s, n).astype(np.complex64)
+
+
+def lb_emulate(n8):
+    """SIM: the VSG through the emulated board loopback (TX imperfections, 20 dB pad, RX gain, crystal
+    offset, phase noise, RX image, RX DC, noise, ADC clipping) and the live 16 -> 8 MS/s decimator."""
+    n = 2 * n8
+    s16 = _sim_seg(n) if LB["on"] else None
+    A = 10 ** ((VG["txg"] + VA["rxg"] - 105) / 20) / 0.6
+    extra = None
     if bg.BR_CHANNELS[VG["ch_i"]][1] == 0 and LB["on"]:         # ch 0 = 2402 MHz: busy with BLE / Wi-Fi
+        t = np.arange(n) / bg.LB_RX_RATE; extra = np.zeros(n, complex)
         for _ in range(int(rng.integers(0, 3))):
             st0 = int(rng.integers(0, n - 6000))
             ble = bs.gfsk_mod(rng.integers(0, 2, 360).tolist(), 16, 0.5)[:6000]
-            x16[st0:st0 + len(ble)] += 10 ** (-38 / 20) * ble * np.exp(2j * np.pi * 3e6 * t[st0:st0 + len(ble)])
-    y = A * x16 * np.exp(1j * (2 * np.pi * off * t + np.cumsum(rng.standard_normal(n)) * 3e-4))
-    y = y + max(A, 0.05) * 0.03 * np.exp(2j * np.pi * bg.LB_LO_OFF * t)
-    nstd = 10 ** ((VA["rxg"] - 95) / 20) + 3e-4
-    y = y + nstd / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
-    y = np.clip(y.real, -1, 1) + 1j * np.clip(y.imag, -1, 1)
+            extra[st0:st0 + len(ble)] += A * 0.6 * 10 ** (-38 / 20) * ble * np.exp(2j * np.pi * 3e6 * t[st0:st0 + len(ble)])
+    y = sim_rx(s16 if s16 is not None else np.zeros(n, np.complex64), vg_freq() + bg.LB_LO_OFF, vg_freq(),
+               bg.LB_LO_OFF, A, delay=rng.uniform(0, 2), off_hz=6e3 + 1.5e3 * np.sin(time.time() / 9), extra=extra)
     return bg.lb_decimate(y)
-
-
-def frac_delay(x, d):
-    """Delay a signal by d samples (any real value), band-limited (FFT phase ramp)."""
-    x = np.asarray(x, complex); k = np.fft.fftfreq(len(x)) * len(x)
-    return np.fft.ifft(np.fft.fft(x) * np.exp(-2j * np.pi * k * d / len(x))).astype(np.complex64)
 
 
 def lb_emulate_tuned(n8, c_ch, lo_sign, m_ch, img_dbc=-55):
-    """SIM for the ACP sweep: RX tuned to channel c_ch with its LO on side lo_sign, TX on channel m_ch.
-    Models what lands in view: the TX signal, the TX LO leakage (a real emission, 4.25 MHz above the TX
-    channel), the RX image of the TX (only if the LO side is chosen wrongly) and receiver noise."""
-    buf, _ = bg.br_sequence(VG["mode"])
-    buf = np.roll(buf, -int(rng.integers(len(buf))))
-    tx = np.tile(buf, int(np.ceil(n8 / len(buf))) + 1)[:n8] / 0.6
-    x16 = sps.resample_poly(tx, 2, 1).astype(np.complex64)
-    n = len(x16); t = np.arange(n) / bg.LB_RX_RATE
-    A = 10 ** ((VG["txg"] + VA["rxg"] - 105) / 20)
-    d = (m_ch - c_ch) * 1e6
-    y = np.zeros(n, complex)
-    if abs(d) < 7.5e6:
-        y += A * x16 * np.exp(2j * np.pi * (d + 6e3) * t)
-    img = 8.5e6 * lo_sign - d
-    if abs(img) < 7.5e6:
-        y += A * 10 ** (img_dbc / 20) * np.conj(x16) * np.exp(2j * np.pi * img * t)
-    lk = d + bg.LB_LO_OFF
-    if abs(lk) < 7.5e6:
-        y += A * 0.6 * 10 ** (-48 / 20) * np.exp(2j * np.pi * lk * t)
-    y += max(A, 0.05) * 0.03 * np.exp(2j * np.pi * lo_sign * bg.LB_LO_OFF * t)
-    nstd = 10 ** ((VA["rxg"] - 95) / 20) + 3e-4
-    y += nstd / np.sqrt(2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
-    y = np.clip(y.real, -1, 1) + 1j * np.clip(y.imag, -1, 1)
+    """SIM for the ACP sweep: RX tuned to channel c_ch with its LO on side lo_sign, TX on channel m_ch."""
+    A = 10 ** ((VG["txg"] + VA["rxg"] - 105) / 20) / 0.6
+    y = sim_rx(_sim_seg(2 * n8), 2402e6 + m_ch * 1e6 + bg.LB_LO_OFF, 2402e6 + c_ch * 1e6,
+               lo_sign * bg.LB_LO_OFF, A, rx_img_db=img_dbc, off_hz=6e3)
     return bg.lb_decimate(y)
+
+
+# ---- CAL plumbing: the same procedure drives the real board or the emulated one
+_SIMTX = {"buf": None, "f": None}
+
+
+def cal_set_tx(buf, f_lo):
+    if SIM:
+        _SIMTX.update(buf=buf, f=f_lo); return
+    CAL["txbuf"] = None if buf is None else np.asarray(buf, np.complex64).reshape(1, -1)
+    CAL["tx_f"] = f_lo
+    CAL["tx_seq"] += 1; seq = CAL["tx_seq"]; t0 = time.time()
+    while CAL["tx_ack"] < seq:                       # the TX thread has switched to the new buffer
+        if time.time() - t0 > 3 or not LB["on"]:
+            raise RuntimeError("transmitter not running (LOOPBACK off?)")
+        time.sleep(0.005)
+    time.sleep(0.08)                                 # flush the samples already queued on USB (~35 ms)
+
+
+def cal_capture(f, g, n):
+    if SIM:
+        A = 10 ** ((VG["txg"] + g - 105) / 20) / 0.6
+        b = _SIMTX["buf"]
+        s16 = np.resize(b, n).astype(np.complex64) if b is not None else np.zeros(n, np.complex64)
+        VA_g, VA["rxg"] = VA["rxg"], g
+        try:
+            return sim_rx(s16, _SIMTX["f"], f, 0.0, A, rx_img_db=-45)
+        finally:
+            VA["rxg"] = VA_g
+    return radio.capture(bg.LB_RX_RATE, f, 0.0, g, n + 4000)[4000:]   # skip the RX settling after a retune
+
+
+def run_cal(set_status_cb):
+    CAL["override"] = True
+    try:
+        log = []
+        try:
+            res = bcal.run_loopback_cal(cal_set_tx, cal_capture, VA["rxg"], status=set_status_cb, log=log)
+        finally:
+            if not SIM and log:
+                try:
+                    with open(os.path.join(HERE, "b210_cal_log.txt"), "w") as f:
+                        f.write(f"# TX DSP shift (should be 0): {radio.tx_dsp}\n" + "\n".join(log) + "\n")
+                except Exception:
+                    pass
+        CAL.update(res=res, src="session", ok=True, ver=CAL["ver"] + 1, msg="")
+        if not SIM:
+            try:
+                bcal.save_section("loopback", res)
+            except Exception as ex:
+                print("could not save b210_cal.json:", repr(ex))
+        SWEEP["view"] = "cal"
+    except Exception as ex:
+        CAL["msg"] = f"CAL failed: {ex}"
+        print("CAL failed:", repr(ex))
+    finally:
+        CAL["override"] = False
+        STATS.reset()
+
+
+def run_cal_verify():
+    CAL["override"] = True
+    try:
+        ok, v = bcal.verify(CAL["res"], cal_set_tx, cal_capture, CAL["res"].get("rx_gain", VA["rxg"]))
+        CAL.update(ok=ok, ver=CAL["ver"] + 1)
+        CAL["msg"] = "" if ok else ("stored CAL does not fit this power-up - press CAL" if v else "CAL check failed")
+        if v:
+            print(f"CAL check: leakage {v['leak_off']:.0f} -> {v['leak_on']:.0f} dBc, "
+                  f"image {v['img_off']:.0f} -> {v['img_on']:.0f} dBc  ({'used' if ok else 'not used'})")
+    except Exception as ex:
+        CAL.update(ok=False, msg=f"CAL check failed: {ex}")
+    finally:
+        CAL["override"] = False
+        STATS.reset()
+
+
+def cal_status_text():
+    r = CAL["res"]
+    if CAL["ok"] and r:
+        mid = min(r["points"], key=lambda p: abs(p["ch"] - 39))
+        return (f"CAL {r['time'][5:]} ({'this session' if CAL['src'] == 'session' else 'stored, checked'}): "
+                f"LO {mid['leak_after_dbc']:.0f} dBc  image {mid['img_after_dbc']:.0f} dBc")
+    return CAL["msg"] or "CAL not done - press CAL (LOOPBACK on)"
+
+
+def draw_cal(ax):
+    ax.clear(); dark_ax(ax)
+    r = CAL["res"]; p = sorted(r["points"], key=lambda q: q["ch"]); ch = [q["ch"] for q in p]
+    ax.plot(ch, [q["leak_before_dbc"] for q in p], "o--", color=SUBINK, ms=4, lw=1, label="LO leakage before")
+    ax.plot(ch, [q["leak_after_dbc"] for q in p], "o-", color=ACCENT, ms=5, lw=1.6, label="LO leakage after")
+    ax.plot(ch, [q["img_before_dbc"] for q in p], "s--", color="#8a6a2e", ms=4, lw=1, label="IQ image before")
+    ax.plot(ch, [q["img_after_dbc"] for q in p], "s-", color=ACCENT2, ms=5, lw=1.6, label="IQ image after")
+    ax.set_xlim(-2, 80); ax.set_ylim(-110, -15)
+    ax.legend(loc="upper right", fontsize=7, facecolor=PANEL, edgecolor=PANEL_E, labelcolor=INK, ncol=2)
+    fl = list(r["flatness_db"].values()); dev = [abs(v) for _, v in r["rx_gain_dev_db"]]
+    nf = dict((int(g), v) for g, v in r["noise_dbfs_1mhz"])
+    g_near = min(nf, key=lambda g: abs(g - r["rx_gain"]))
+    ax.text(0.02, 0.04, f"TX->RX flatness over the band  {min(fl):+.1f} / {max(fl):+.1f} dB\n"
+                        f"RX gain steps  within +/-{max(dev):.1f} dB\n"
+                        f"RX noise  {nf[g_near]:.0f} dBFS/MHz at {g_near} dB gain   ({r['duration_s']:.0f} s)",
+            transform=ax.transAxes, fontsize=7.3, color=INK, family="monospace", va="bottom")
+    grid(ax, "channel N (2402 + N MHz)", "dBc (relative to test tone)")
+    pane_title(ax, f"CAL {r['time']} - TX LO leakage and IQ image")
 
 
 def run_acp_sweep(set_status_cb):
@@ -723,17 +880,22 @@ def build_vsa():
     follow = T(0.70, 0.875, "", fontsize=8.2, color=INK)
     axlb, b_lb = make_lb_button([0.70, 0.795, 0.28, 0.06])
     gain_txt = T(0.70, 0.77, "", fontsize=8, color=SUBINK, va="top")
-    axrs = fig.add_axes([0.70, 0.695, 0.085, 0.04]); b_rs = Button(axrs, "Reset"); _style_button(b_rs)
-    axsw = fig.add_axes([0.79, 0.695, 0.105, 0.04]); b_sw = Button(axsw, "ACP sweep"); _style_button(b_sw)
-    axvw = fig.add_axes([0.90, 0.695, 0.08, 0.04]); b_vw = Button(axvw, "View"); _style_button(b_vw)
-    demod = T(0.70, 0.675, "", fontsize=7.6, color=INK, va="top", family="monospace")
-    P["axes"] += [axlb, axrs, axsw, axvw]
-    P["widgets"] = [b_lb, b_rs, b_sw, b_vw]
-    P["widget_axes"] = [axlb, axrs, axsw, axvw]
+    axrs = fig.add_axes([0.70, 0.665, 0.062, 0.04]); b_rs = Button(axrs, "Reset"); _style_button(b_rs)
+    axsw = fig.add_axes([0.767, 0.665, 0.088, 0.04]); b_sw = Button(axsw, "ACP sweep"); _style_button(b_sw)
+    axcl = fig.add_axes([0.86, 0.665, 0.055, 0.04]); b_cl = Button(axcl, "CAL"); _style_button(b_cl)
+    axvw = fig.add_axes([0.92, 0.665, 0.06, 0.04]); b_vw = Button(axvw, "View"); _style_button(b_vw)
+    demod = T(0.70, 0.645, "", fontsize=7.6, color=INK, va="top", family="monospace")
+    P["axes"] += [axlb, axrs, axsw, axcl, axvw]
+    P["widgets"] = [b_lb, b_rs, b_sw, b_cl, b_vw]
+    P["widget_axes"] = [axlb, axrs, axsw, axcl, axvw]
     b_rs.on_clicked(lambda e: (STATS.reset(), SWEEP.update(view="spectrum")))
     b_sw.on_clicked(lambda e: SWEEP.update(run=True))
-    b_vw.on_clicked(lambda e: SWEEP.update(view="spectrum" if SWEEP["view"] == "sweep" or not STATS.sweep
-                                           else "sweep"))
+    b_cl.on_clicked(lambda e: CAL.update(run=True))
+
+    def next_view(_=None):
+        views = ["spectrum"] + (["sweep"] if STATS.sweep else []) + (["cal"] if CAL["res"] else [])
+        SWEEP["view"] = views[(views.index(SWEEP["view"]) + 1) % len(views)] if SWEEP["view"] in views else "spectrum"
+    b_vw.on_clicked(next_view)
     cfg = {"key": None}
 
     def on_show():
@@ -751,30 +913,42 @@ def build_vsa():
             set_status("NO SAMPLES", IDLE_C); return
         peak = float(20 * np.log10(np.max(np.abs(x8)) + 1e-9))
         VA["peak"], VA["clip"] = peak, peak > -1.0
-        if VA["auto"]:                                         # auto RX gain: keep the peak near -8 dBFS
-            if peak > -3 and VA["rxg"] > 0:
-                VA["rxg"] = max(0.0, VA["rxg"] - 6)
-            elif peak < -20 and VA["rxg"] < 76:
-                VA["rxg"] = min(76.0, VA["rxg"] + 4)
+        if VA["auto"]:                     # auto RX gain: peak between -18 and -7 dBFS (headroom for linearity)
+            if peak > -7 and VA["rxg"] > 0:
+                VA["rxg"] = max(0.0, VA["rxg"] - (6 if peak > -3 else 3))
+            elif peak < -18 and VA["rxg"] < 76:
+                VA["rxg"] = min(76.0, VA["rxg"] + 3)
         m_ch = bg.BR_CHANNELS[VG["ch_i"]][1]
         if not VA["clip"]:
             STATS.add_capture(x8, VG["mode"], m_ch)
+        def _st(t):
+            set_status(t, ACCENT); fig.canvas.draw_idle(); plt.pause(0.001) if not SELFTEST else None
         if SWEEP["run"]:
             SWEEP["run"] = False
             if LB["on"]:
-                def _st(t):
-                    set_status(t, ACCENT); fig.canvas.draw_idle(); plt.pause(0.001) if not SELFTEST else None
                 run_acp_sweep(_st)
+        if CAL["run"]:
+            CAL["run"] = False
+            if LB["on"]:
+                run_cal(_st)
+            else:
+                CAL["msg"] = "CAL needs LOOPBACK ON (with the attenuator)"
+        if CAL["verify"] and LB["on"] and not SIM:
+            CAL["verify"] = False
+            _st("CHECKING CAL"); run_cal_verify()
         dr = dynamic_range_db(x8)
         VA["dr"] = dr
         drs = f"{dr:.0f} dB" if dr else "-"
-        gain_txt.set_text(f"RX gain {VA['rxg']:.0f} dB (auto)   peak {peak:.0f} dBFS\n"
+        gain_txt.set_text(f"RX gain {VA['rxg']:.0f} dB (auto)   peak {peak:.0f} dBFS"
+                          + ("   ADC CLIPPING" if VA["clip"] else "") + "\n"
                           f"dynamic range {drs}" + ("   (need >= 45 dB for ACP)" if (dr and dr < 45) else "")
-                          + ("\nADC CLIPPING - lowering gain" if VA["clip"] else ""))
+                          + "\n" + cal_status_text())
         # ---- spectrum ----
         sp = STATS.spec_pattern()
         if SWEEP["view"] == "sweep" and STATS.sweep:
             draw_sweep(axTL)
+        elif SWEEP["view"] == "cal" and CAL["res"]:
+            draw_cal(axTL)
         elif sp:
             draw_psd(axTL, f"RF spectrum ({sp}, RBW 10 kHz)", STATS.pk[sp], acp_vals=bg.acp(STATS.av[sp]),
                      av_lin=STATS.av[sp], intf=STATS.intf)
@@ -1452,27 +1626,38 @@ fig.canvas.mpl_connect("key_press_event", on_key)
 
 # ---- TX thread: streams the VSG sequence only while LOOPBACK is ON and the VSA or VSG tab is open ----
 def tx_thread():
+    """Streams the VSG (16 MS/s, LO 4.25 MHz above the channel, CAL-corrected) only while LOOPBACK is ON
+    and the VSA or VSG tab is open. During CAL it streams the test tone instead (or nothing)."""
     tx = radio.tx_stream(); md = radio.tmd
-    streaming, key_cur, buf = False, None, None
+    streaming, key_cur, buf, sent = False, None, None, 0
     while running:
         try:
             want = LB["on"] and active in ("an", "vg")
-            if not want:
+            cal = CAL["override"]
+            if not want or (cal and CAL["txbuf"] is None):
                 if streaming:
                     md.start_of_burst = False; md.end_of_burst = True
                     tx.send(np.zeros((1, 100), np.complex64), md); streaming = False
-                time.sleep(0.05)
+                if cal:
+                    CAL["tx_ack"] = CAL["tx_seq"]
+                key_cur = None
+                time.sleep(0.02)
                 continue
-            key = (VG["ch_i"], VG["mode"], VG["txg"])
-            if key != key_cur or buf is None:
-                b, _ = bg.br_sequence(VG["mode"])
-                buf = b.reshape(1, -1).astype(np.complex64)
-                radio.set_tx_lb(vg_freq(), VG["txg"])
-                key_cur = key
+            if cal:
+                key, seq = ("cal", CAL["tx_seq"]), CAL["tx_seq"]
+                if key != key_cur:
+                    buf = CAL["txbuf"]; radio.set_tx_lo(CAL["tx_f"], VG["txg"]); key_cur, sent = key, 0
+            else:
+                key = (VG["ch_i"], VG["mode"], VG["txg"], CAL["ok"], CAL["ver"])
+                if key != key_cur or buf is None:
+                    buf = vsg_tx16().reshape(1, -1)
+                    radio.set_tx_lo(vg_freq() + bg.LB_LO_OFF, VG["txg"]); key_cur, sent = key, 0
             md.start_of_burst = not streaming; md.end_of_burst = False; md.has_time_spec = False
-            tx.send(buf, md); streaming = True
+            tx.send(buf, md); streaming = True; sent += 1
+            if cal and sent >= 2:
+                CAL["tx_ack"] = seq
         except Exception as ex:
-            print("TX error:", repr(ex)); streaming = False; time.sleep(0.5)
+            print("TX error:", repr(ex)); streaming = False; key_cur = None; time.sleep(0.5)
 
 
 if not SIM:
@@ -1516,6 +1701,18 @@ if SELFTEST:
     VG["ch_i"] = 1; STATS.reset(); SWEEP.update(run=True)                 # spec ACP channel 3
     render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_ch3.png"), 4)
     print("    ACP sweep (ch 3):", STATS.sweep["eval"])
+    VG["ch_i"] = bg.BR_DEFAULT_CH; STATS.reset(); CAL["run"] = True       # loopback CAL
+    render_tab_png("an", os.path.join(outdir, "2_vsa_cal.png"), 3)
+    for p in CAL["res"]["points"]:
+        print(f"    CAL ch {p['ch']:2d}: leak {p['leak_before_dbc']:.1f} -> {p['leak_after_dbc']:.1f}   "
+              f"image {p['img_before_dbc']:.1f} -> {p['img_after_dbc']:.1f} dBc   level {p['tone_dbfs']:.1f} dBFS")
+    print("    CAL flat", CAL["res"]["flatness_db"], "lin", CAL["res"]["rx_gain_dev_db"], "nf", CAL["res"]["noise_dbfs_1mhz"])
+    STATS.reset(); SWEEP["view"] = "spectrum"
+    render_tab_png("an", os.path.join(outdir, "2_vsa_after_cal.png"), 5)
+    print("    AUTO after CAL", STATS.counts(), [(nm, v, ok) for _, nm, v, _, ok in STATS.summary(39)])
+    SWEEP["run"] = True
+    render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_mid_after_cal.png"), 4)
+    print("    ACP sweep (mid, after CAL):", STATS.sweep["eval"])
     VG["ch_i"] = 0; STATS.reset(); SWEEP["view"] = "spectrum"            # ch 0: nearby traffic flag
     render_tab_png("an", os.path.join(outdir, "2_vsa_ch0_interference.png"), 6)
     print("    ch 0 interference flags:", STATS.intf)

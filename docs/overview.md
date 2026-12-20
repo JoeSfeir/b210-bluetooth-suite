@@ -52,12 +52,17 @@ The **Simulation** tab animates exactly this chain, one block at a time.
 - Four tabs sharing one `MultiUSRP`; switching tabs reconfigures rate/frequency rather than reconnecting.
 - **VSG is the master**: channel, payload and TX level live there; the **VSA follows** them and resets its
   statistics when they change. The transmitter runs only while LOOPBACK is ON and the VSA or VSG tab is open.
-- VSA: auto RX gain (keeps the peak near −8 dBFS, skips clipped captures), dynamic-range indicator,
+- VSA: auto RX gain (keeps the peak between −18 and −7 dBFS, skips clipped captures), dynamic-range indicator,
   peak-hold spectrum with 20 dB BW and ACP bands, demodulated frequency, FSK error + drift, RF.TS table,
   demodulation table.
 - In `--sim` the loopback is emulated (TX level, pad, RX gain, crystal offset, phase noise, noise, the LO
   leakage tone, ADC clipping) and goes through the same decimator as the live path.
 - `--selftest` renders every tab (and every Simulation standard/payload combination) to PNG.
+
+`b210_cal.py` holds the loopback self-calibration (CAL): tone measurement with tagged test signals, the
+three-reading solver for the TX LO-leakage and IQ corrections, flatness / gain / noise tables, and the
+start-up check of stored corrections. `bt_gen.lb_tx16()` builds the 16 MS/s LO-centred TX buffer that the
+corrections are applied to.
 
 See [`compliance.md`](compliance.md) for the spec-vs-implementation review.
 

@@ -49,9 +49,10 @@ PC: Python builds the GFSK packet (8 MS/s) → USB 3 → FPGA interpolates → 1
 ```
 
 The VSG builds one waveform (24 packets on a 1.25 ms grid) and a background thread streams it to the board
-in a loop, so the transmission is continuous while LOOPBACK is on. The TX LO is also offset by 4.25 MHz;
-its leakage therefore appears ~4 channels above the carrier (about −46 dBc measured), which the ACP sweep
-correctly reports as a real emission of this transmitter.
+in a loop, so the transmission is continuous while LOOPBACK is on. The TX LO sits 4.25 MHz above the
+channel; the offset is made in software (16 MS/s), so CAL can pre-correct every sample. Without CAL the
+TX LO leakage appears ~4 channels above the carrier and the IQ image ~8–9 channels above; the ACP sweep
+correctly reports both as real emissions of this transmitter.
 
 ### How the suite drives the board in loopback
 
@@ -63,7 +64,8 @@ RF A  TX/RX ──► 20–40 dB attenuator ──► RF B  RX2
 1. VSG: channel, payload pattern and TX level → waveform → streamed continuously.
 2. VSA: captures a **30 ms block** at 16 MS/s (≈ 24 packets), decimates to 8 MS/s, then analyses every
    packet: access-code correlation, fractional-sample timing, decoding (HEC, CRC), RF.TS measurements.
-3. Auto RX gain keeps the ADC peak around −8 dBFS and throws away clipped captures.
+3. Auto RX gain keeps the ADC peak between −18 and −7 dBFS and throws away clipped captures. (At
+   −5 dBFS the receiver was driven too hard: ACP in view rose from −60 to −42 dBc.)
 4. Repeat. Statistics accumulate until each test has ≥ 10 packets, then a verdict is shown.
 
 ---
@@ -134,24 +136,81 @@ Out of the box the B210 is a **relative** instrument. What each number on screen
 | Initial carrier offset (ICFT) in loopback | ⚠️ partly | TX and RX share the same TCXO, so its error (**±2 ppm = ±4.9 kHz at 2.44 GHz**) cancels and is invisible. An external 10 MHz reference or GPSDO, or measuring a different device, makes it real. |
 | 20 dB bandwidth, ACP in dBc | ✅ relative | ratios on one capture; limited by dynamic range (section 2) |
 | Anything in **dBm** (output power, power density, absolute ACP, band edges) | ❌ no | UHD "gain" is a setting in dB, not a power level; the real gain varies by several dB with frequency, temperature and from board to board. Needs a power meter or a calibrated analyser as reference. |
-| IQ image, LO leakage | ⚠️ partly | the AD9361 corrects the receiver automatically; the transmitter's LO leakage and IQ balance are not corrected yet |
+| IQ image, LO leakage | ✅ after CAL | the AD9361 corrects the receiver automatically; CAL corrects the transmitter in software (measured −66 to −76 dBc leakage, −68 to −81 dBc image) |
 
-### Planned calibration procedure (CAL)
+### The CAL button (loopback self-calibration)
 
-Not implemented yet; this is the plan:
+Press **CAL** in the VSA with LOOPBACK on and the attenuator connected. It takes about 11 seconds and
+needs no extra equipment.
 
-1. **Loopback self-calibration (no extra equipment)**
-   - RX/TX gain map across the band → flat relative readings on every channel.
-   - TX LO-leakage and IQ-balance correction (UHD `set_tx_dc_offset` / `set_tx_iq_balance`), chosen by
-     minimising the leakage and image the VSA sees → cleaner ACP.
-   - Noise-floor map per gain → honest dynamic-range figure.
-   - Saved to `b210_cal.json` (board-specific, not committed to git).
-2. **One absolute anchor (needs a power meter or calibrated analyser)**
-   - Measure the TX output at one frequency and gain → TX and RX offsets in dBm, plus the attenuator's
-     real loss → enables output power (CA/01), power density (CA/02), band edges (CA/04) and ACP in dBm.
-3. **Frequency reference (optional)**
-   - 10 MHz from a GPSDO or a lab reference into the REF input → absolute frequency error (±2 ppm →
-     below 1 ppb with a locked GPSDO).
+![CAL result on the real board: LO leakage and IQ image before (dashed) and after (solid)](images/cal_live.png)
+
+1. **TX LO leakage and IQ image correction.** UHD gives no manual TX DC/IQ correction on the B210
+   (the AD9361 corrects only its receiver), so the suite corrects the transmitter in software. The
+   4.25 MHz offset is made in our own code (TX at 16 MS/s), so every DAC sample passes through it and
+   is pre-distorted: `s' = s + k·conj(s) + d`. CAL sends a test tone and measures the leakage and the
+   image with the receiver tuned so that neither lands on its own DC or image. It solves `d` and `k`
+   from three power readings per round (no phase reference needed), in three rounds, at channels
+   0 / 20 / 39 / 59 / 78. Values in between are interpolated.
+2. **TX → RX flatness** across the band (tone level per channel, relative to Mid).
+3. **RX gain-step linearity** (tone level versus RX gain setting).
+4. **Receiver noise floor** versus RX gain, transmitter off.
+
+**Result on the real board** (20 Dec 2026, TX gain 60 dB, 20 dB pad):
+
+| Channel | LO leakage before → after | IQ image before → after |
+|---------|---------------------------|-------------------------|
+| 0  | −39.7 → **−68.1 dBc** | −48.8 → **−81.1 dBc** |
+| 20 | −39.9 → **−68.3** | −49.5 → **−78.1** |
+| 39 | −39.9 → **−71.2** | −49.9 → **−74.4** |
+| 59 | −39.7 → **−65.8** | −50.3 → **−67.6** |
+| 78 | −39.9 → **−75.6** | −50.8 → **−81.2** |
+
+The same run measured flatness within ±0.1 dB across the band, RX gain steps within ±1.4 dB, and RX noise
+of −74 dBFS/MHz at 40 dB gain. Below about 40 dB gain the noise stays at that level, which means the ADC,
+not the noise figure, sets the floor there.
+
+Results go to `b210_cal.json` (board-specific, not in git). Every reading of the last run goes to
+`b210_cal_log.txt`. In the VSA, **View** shows the CAL plot, and a status line under the gain shows the
+current state.
+
+**Two things that make the readings trustworthy** (both found on the real board, where the first versions
+of CAL gave random results):
+
+- **The TX is tuned with no digital frequency shift.** By default UHD makes up the few-Hz error of the
+  AD9361 synthesizer with a DSP shift in the FPGA. That shift rotates our samples, and the correction with
+  them, against the LO's own leakage, about 1 Hz on this board. So the same correction gave −41 dBc one
+  moment and −34 dBc 0.3 s later. The suite now asks for the LO exactly where it wants it, with DSP shift 0;
+  the log's first line confirms it.
+- **Every reading proves which test signal it saw.** The board queues tens of ms of TX samples, so a
+  capture just after a change can still hold the previous tone. Each new tone is moved by 6 FFT bins
+  (5.9 kHz). A capture is used only if it contains just the expected tone, and two such readings must
+  agree. A correction that does not improve its channel by at least 1 dB is dropped, so CAL can never
+  leave a channel worse.
+
+The corrections hold for one power-up: the AD9361 runs its own calibration at start-up and leaves a
+different residual each time. So the first time LOOPBACK is turned on after starting the suite, the stored
+corrections are **checked** at channels 0, 39 and 78. They are used only if they help on all three;
+otherwise the status line asks you to press CAL.
+
+What changes in the measurements: ACP and spurious emissions (the leakage sits 4 channels above the
+carrier, the image 8–9 channels above). The in-channel tests (ICFT, drift, Δf1, Δf2, bandwidth) are
+unaffected.
+
+**Open item.** After CAL, the ACP sweep with the TX on ch 39 still shows two channels at about −40 dBc
+(ch 42 and 43, three and four channels above). They count as two of the three exceptions the spec
+allows, so the sweep passes. They appeared in two sweeps in a row, as did a smaller spike at ch 5 and a
+hump around ch 60–66, so they are more likely the board than passing traffic. Not yet explained.
+
+![ACP sweep on the real board after CAL, TX on ch 39](images/acp_sweep_live.png)
+
+### Still needed for absolute power
+
+- **One absolute anchor** (power meter or calibrated analyser): measure the TX output at one frequency
+  and gain → together with the flatness and gain tables above, output power (CA/01), power density
+  (CA/02), band edges (CA/04) and ACP in dBm.
+- **Frequency reference (optional):** 10 MHz from a GPSDO or a lab reference into the REF input →
+  absolute frequency error (±2 ppm → below 1 ppb with a locked GPSDO).
 
 Calibration drifts with temperature: let the board warm up ~15 minutes, and repeat the loopback part
 when the room temperature changes.
