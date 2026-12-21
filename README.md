@@ -128,12 +128,15 @@ launchers/               Windows .bat launchers (live + simulation)
 docs/manual.md           How the radio works; NF, real-time and calibration limits
 docs/compliance.md       Bluetooth RF test spec vs this implementation, test by test
 docs/overview.md         How the code fits together
+docs/B210_Bluetooth_Architecture.pdf  Design rationale: front end, FPGA role, filters, formulas, CAL math, why Python
 docs/images/             Live screenshots (VSA, CAL, ACP sweep) and setup photo
 requirements.txt         Python dependencies (UHD via conda)
 LICENSE                  MIT
 ```
 
-See [`docs/overview.md`](docs/overview.md) for how the pieces fit together.
+See [`docs/overview.md`](docs/overview.md) for how the pieces fit together, and the
+[architecture PDF](docs/B210_Bluetooth_Architecture.pdf) for every design choice in detail: front-end frequency plan,
+what the FPGA does, each filter and its measured response, the RF.TS formulas, the CAL mathematics and why Python.
 
 ## License
 
