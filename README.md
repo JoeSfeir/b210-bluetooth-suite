@@ -2,8 +2,8 @@
 
 A do-it-yourself **Bluetooth signal generator (VSG) and analyser (VSA)** for the
 [Ettus/NI USRP **B210**](https://www.ettus.com/all-products/ub210-kit/) software-defined radio, written in
-Python. In loopback the board generates Bluetooth BR DH1 test packets and measures its own transmitter
-against the Bluetooth RF test spec. It also includes a receive-only Bluetooth sniffer and an interactive
+Python. In loopback the board generates Bluetooth BR DH1 and EDR (2 Mb/s π/4-DQPSK, 3 Mb/s 8DPSK) test packets
+and measures its own transmitter against the Bluetooth RF test spec. It also includes a receive-only Bluetooth sniffer and an interactive
 simulation that steps a packet through the radio block by block.
 
 ![VSA live in loopback: BR DH1, channel 39, all nine RF.TS transmitter tests passing](docs/images/vsa_live.png)
@@ -31,7 +31,7 @@ One window, four tabs (click the tab, or press `1` / `2` / `3` / `4`):
 |-----|--------------|------------------|
 | **Simulation** | Steps one packet through all 14 blocks of the radio in slow motion, with a plain-language caption and the active hardware block highlighted. Every step is rebuilt from the actual packet, so changing the standard (BR / EDR 2M / EDR 3M) or the payload (PRBS9 / 11110000 / 10101010) visibly changes the bits, the modulation, the I/Q, the spectrum and the demodulation. | No |
 | **VSA** | Analyser. It **follows the VSG automatically** — nothing to set — and runs the Bluetooth RF test-spec (RF.TS) transmitter tests on every received packet, with auto RX gain, a dynamic-range indicator, an interference flag and a demodulation table (sync, header, HEC, payload, CRC, packet error rate, bit errors). **ACP sweep** measures every channel across the band; **CAL** self-calibrates the loopback (TX LO leakage and IQ image correction, gain flatness, noise floor). | Yes (or `--sim`) |
-| **VSG** | Generator. BR DH1 packets (27-byte payload, test mode) with only three settings: channel (the RF.TS test channels 0 / 3 / 39 / 75 / 78), payload (AUTO cycles the three test patterns, or one pattern) and TX level — plus the **LOOPBACK** button. | No to view; board + LOOPBACK to transmit |
+| **VSG** | Generator. BR DH1 packets (27-byte payload, test mode) or EDR 2-DH1 / 2-DH5 / 3-DH1 / 3-DH5 (maximum-length PRBS9), with only three settings: channel (the RF.TS test channels 0 / 3 / 39 / 75 / 78), packet / payload (BR AUTO cycles the three test patterns) and TX level — plus the **LOOPBACK** button. | No to view; board + LOOPBACK to transmit |
 | **Sniffer** | Receive-only capture of real Bluetooth around you: BLE advertising (ch 37/38/39) and Classic. Live spectrum, waterfall, device table and packet log. | Yes (or `--sim`) |
 
 ### Loopback: VSG -> VSA
@@ -43,10 +43,9 @@ analysis band) and the receiver captures at 16 MS/s, then filters and decimates 
 The VSA shows the **dynamic range**: you want at least ~45 dB for a meaningful ACP result — raise the
 TX level if it is lower; the auto RX gain backs off if the ADC clips.
 
-### Built so far: BR DH1, measured to the RF test spec
+### Built so far: BR DH1 and EDR, measured to the RF test spec
 
-The first standard is built end to end and checked bit by bit; the others follow once it is validated
-on the board.
+#### BR DH1
 
 | RF.TS test | Measurement | Payload used | Limit |
 |------------|-------------|--------------|-------|
@@ -65,16 +64,32 @@ for the full test-by-test review of the specification against this implementatio
 \* The spec limits for ACP are absolute (dBm); the uncalibrated board shows them relative to the carrier,
 i.e. as if the output were 0 dBm.
 
+#### EDR (2-DH1 / 2-DH5 / 3-DH1 / 3-DH5)
+
+Packet per the core spec: GFSK access code + header, 5 µs guard, sync sequence (reference + 10 DPSK
+symbols), π/4-DQPSK or 8DPSK payload with SRRC (roll-off 0.4) pulses, two-symbol trailer.
+
+| RF.TS test | Measurement | Limit (π/4-DQPSK / 8DPSK) |
+|------------|-------------|---------------------------|
+| TRM/CA/10 | Relative power P_DPSK − P_GFSK (central 90 % of each part) | −4 … +1 dB |
+| TRM/CA/11 | ω_i from the header · ω_0 and ω_i + ω_0 per 50-symbol block | 75 · 10 · 75 kHz |
+| TRM/CA/11 | DEVM per core spec Appendix C (per-block sampling phase and frequency, 200 blocks): RMS · peak · 99 % | 0.20 / 0.13 · 0.35 / 0.25 · 0.30 / 0.20 |
+| TRM/CA/12 | Differential phase encoding: 100 packets compared with PRBS9 | ≥ 99 % error-free |
+| TRM/CA/13 | In-band spurious, 100 kHz RBW gated to the DPSK part: \|M−N\| = 1 · = 2 · ≥ 3 (ACP sweep) | −26 dB rel. · −20 * · −40 * |
+
+EDR's envelope varies, so it shows TX amplifier compression that BR (constant envelope) hides: if DEVM or
+the ±1 MHz spurious test fails, lower the TX level.
+
 **Packet format, verified bit-exact** against [libbtbb](https://github.com/greatscottgadgets/libbtbb)
 (the open-source decoder that works on real Bluetooth traffic): GIAC sync word `0x475C58CC73345E72`,
 preamble/trailer polarity, FEC-1/3 header with UAP-seeded HEC (400/400 random headers match), payload
 header LLID/FLOW/LENGTH, and UAP-seeded CRC-16 (400/400 random payloads match). Test mode: no whitening.
-The Simulation still covers BR, EDR 2M (π/4-DQPSK) and EDR 3M (8DPSK); `bt_gen.py` also keeps
+The Simulation covers BR, EDR 2M (π/4-DQPSK) and EDR 3M (8DPSK); `bt_gen.py` also keeps
 generators for LE 1M/2M, LE Coded and Channel Sounding, ready to be brought into the VSA/VSG next.
 
 ### What it can and cannot do
 
-- ✅ Generate BR DH1 test packets and grade the board's own transmitter in loopback against the RF.TS limits.
+- ✅ Generate BR DH1 and EDR test packets and grade the board's own transmitter in loopback against the RF.TS limits.
 - ✅ Decode every received packet (sync, HEC, CRC) and count packet and bit errors.
 - ✅ Decode **BLE advertising** packets fully in the Sniffer and recover the Classic **LAP**.
 - ❌ **Cannot** read the content of an encrypted Bluetooth connection or a Classic data payload — those are scrambled/encrypted by design, and this project does not attempt to break that.
@@ -120,6 +135,7 @@ On Windows, double-click a launcher in [`launchers/`](launchers/) instead
 b210_suite.py            Main app (Simulation / VSA / VSG / Sniffer tabs)
 bt_gen.py                BR DH1 RF.TS test engine + loopback DSP; generators for
                          LE 1M/2M, LE Coded, Channel Sounding (next steps)
+bt_edr.py                EDR RF.TS test engine (CA/10 – CA/13, DEVM per core spec)
 bt_phy.py                Bluetooth BR/EDR physical layer (build + analyse packets)
 bt_sniff.py              BLE + Classic receive / decode library
 b210_cal.py              Loopback self-calibration (CAL) + stored corrections (b210_cal.json)

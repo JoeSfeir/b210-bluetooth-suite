@@ -5,13 +5,15 @@ B210 Bluetooth VSA / VSG Suite - one window, four tabs sharing a single board.
                Changing the standard (BR / EDR) or the payload pattern rebuilds every step.
   VSA        : Vector Signal Analyser. Follows the VSG automatically (no settings to match) and runs
                the Bluetooth RF test-spec (RF.TS) transmitter tests on every received packet:
-               ICFT, carrier drift + drift rate, Df1avg / Df2max / ratio, 20 dB bandwidth, ACP,
-               plus a demodulation table (sync, HEC, CRC, payload, bit errors). Auto RX gain.
-  VSG        : Vector Signal Generator. BR DH1 (27-byte payload, test mode) - channel, payload
-               pattern (AUTO cycles the three RF.TS test patterns) and TX level. LOOPBACK button.
+               BR: ICFT, carrier drift + drift rate, Df1avg / Df2max / ratio, 20 dB bandwidth, ACP.
+               EDR: relative power, w_i / w_0, DEVM (RMS / peak / 99 %), differential phase
+               encoding, in-band spurious.  Plus a demodulation table. Auto RX gain.
+  VSG        : Vector Signal Generator. BR DH1 (27-byte payload, test mode; AUTO cycles the three RF.TS
+               test patterns) or EDR 2-DH1 / 2-DH5 / 3-DH1 / 3-DH5 (maximum-length PRBS9) - channel,
+               packet and TX level. LOOPBACK button.
   Sniffer    : receive-only capture of real Bluetooth around you (BLE advertising / Classic).
 
-  The first fully-built setting is BR DH1; EDR and LE are added once it is validated on the board.
+  BR DH1 and EDR are built to the RF test suite (see docs/compliance.md); LE comes next.
 
     LOOPBACK:  RF A TX/RX -> 20-40 dB attenuator -> RF B RX2   (NEVER without the attenuator)
     The board transmits only while LOOPBACK is ON and the VSA or VSG tab is open.
@@ -42,6 +44,7 @@ from scipy import signal as sps
 import bt_phy as bp
 import bt_sniff as bs
 import bt_gen as bg
+import bt_edr as be
 
 if not SIM:
     import uhd
@@ -461,6 +464,22 @@ VG = {"ch_i": bg.BR_DEFAULT_CH, "mode": bg.BR_PAYLOAD_MODES[0], "txg": 60.0}
 SWEEP = {"run": False, "view": "spectrum"}
 VA = {"rxg": 40.0, "auto": True, "peak": None, "dr": None, "clip": False}
 STATS = bg.BRStats()
+ESTATS = be.EDRStats()
+# VSG packet choices: BR DH1 (payload modes) and EDR (maximum-length PRBS9)
+PKT_CHOICES = [(f"BR DH1   {m}", m) for m in bg.BR_PAYLOAD_MODES] + \
+              [(f"{m.split()[0]} {m.split()[1]}  PRBS9  (max length)", m) for m in be.EDR_MODES]
+
+
+def edr():
+    return be.is_edr(VG["mode"])
+
+
+def cur_stats():
+    return ESTATS if edr() else STATS
+
+
+def reset_stats():
+    STATS.reset(); ESTATS.reset()
 LB_BUTTONS = []
 # CAL: loopback self-calibration (b210_cal.py). Corrections are used only when measured this session
 # or when stored ones pass a quick check on this power-up (the AD9361 recalibrates at start-up).
@@ -482,7 +501,8 @@ def vsg_tx16():
     key = (VG["ch_i"], VG["mode"], CAL["ok"], CAL["ver"])
     if key != _TXC["key"]:
         ch = bg.BR_CHANNELS[VG["ch_i"]][1]
-        _TXC["buf"] = bcal.apply(bg.lb_tx16(bg.br_sequence(VG["mode"])[0]), *cal_corr(ch))
+        seq = be.edr_sequence(VG["mode"]) if edr() else bg.br_sequence(VG["mode"])[0]
+        _TXC["buf"] = bcal.apply(bg.lb_tx16(seq), *cal_corr(ch))
         _TXC["key"] = key
     return _TXC["buf"]
 
@@ -492,8 +512,10 @@ def vg_freq():
 
 
 def vg_cfg_text():
-    name = bg.BR_CHANNELS[VG["ch_i"]][0].split()
-    return f"BR DH1 · ch {bg.BR_CHANNELS[VG['ch_i']][1]} ({vg_freq()/1e6:.0f} MHz) · {VG['mode'].split()[0]}"
+    ch = f"ch {bg.BR_CHANNELS[VG['ch_i']][1]} ({vg_freq()/1e6:.0f} MHz)"
+    if edr():
+        return f"EDR {be.ptype_of(VG['mode'])} · {ch} · PRBS9"
+    return f"BR DH1 · {ch} · {VG['mode'].split()[0]}"
 
 
 def refresh_lb_buttons():
@@ -509,7 +531,7 @@ def refresh_lb_buttons():
 
 def toggle_lb(_=None):
     LB["on"] = not LB["on"]
-    STATS.reset()
+    reset_stats()
     refresh_lb_buttons(); fig.canvas.draw_idle()
 
 
@@ -548,6 +570,8 @@ def sim_rx(s16, f_lo, rx_center, lo_dc, A, rx_img_db=-55.0, delay=0.0, off_hz=0.
     n = len(s16); t = np.arange(n) / bg.LB_RX_RATE
     if s16 is not None and np.any(s16):
         nu, c, gr = simb_imperf(f_lo)
+        sat = 1.6 * 10 ** ((70 - VG["txg"]) / 20)                 # TX amplifier: soft compression (Rapp, p=2)
+        s16 = s16 / (1 + (np.abs(s16) / sat) ** 4) ** 0.25          # only EDR's varying envelope feels it
         y = A * gr * fft_move(s16 + nu * np.conj(s16) + c, f_lo - rx_center, delay=delay)
     else:
         y = np.zeros(n, complex)
@@ -649,7 +673,7 @@ def run_cal(set_status_cb):
         print("CAL failed:", repr(ex))
     finally:
         CAL["override"] = False
-        STATS.reset()
+        reset_stats()
 
 
 def run_cal_verify():
@@ -665,7 +689,7 @@ def run_cal_verify():
         CAL.update(ok=False, msg=f"CAL check failed: {ex}")
     finally:
         CAL["override"] = False
-        STATS.reset()
+        reset_stats()
 
 
 def cal_status_text():
@@ -702,7 +726,9 @@ def run_acp_sweep(set_status_cb):
     while the receiver steps across the band. Per channel: power in f(N) +/- 500 kHz, time-averaged over
     the capture (the spec's average detector), max hold over 2 captures."""
     m_ch = bg.BR_CHANNELS[VG["ch_i"]][1]
-    saved = VG["mode"]; VG["mode"] = "PRBS9"
+    saved = VG["mode"]
+    if not edr():
+        VG["mode"] = "PRBS9"
     if not SIM:
         time.sleep(0.25)
     pw = {}
@@ -722,13 +748,13 @@ def run_acp_sweep(set_status_cb):
         time.sleep(0.25)
     ref = pw.get(m_ch, 1e-30)
     rel = {nch: 10 * np.log10(v / ref + 1e-30) for nch, v in pw.items() if nch != m_ch}
-    STATS.sweep = {"ch": m_ch, "rel": rel, "eval": bg.acp_sweep_eval(rel, m_ch), "t": time.time()}
+    cur_stats().sweep = {"ch": m_ch, "rel": rel, "eval": bg.acp_sweep_eval(rel, m_ch), "t": time.time()}
     SWEEP["view"] = "sweep"
 
 
 def draw_sweep(ax):
     ax.clear(); dark_ax(ax)
-    sw = STATS.sweep; m = sw["ch"]; ev = sw["eval"]
+    sw = cur_stats().sweep; m = sw["ch"]; ev = sw["eval"]
     ch = np.array(sorted(sw["rel"])); v = np.array([sw["rel"][c] for c in ch])
     exc = {n for n, _ in ev["exceptions"]}
     cols = [ACCENT2 if c in exc else (MASK_C if (abs(c - m) == 2 and val > bg.BR_LIM["acp2"]) or
@@ -750,13 +776,88 @@ def dynamic_range_db(x8):
         return None
     p = np.abs(x8) ** 2
     ps = np.mean(np.concatenate([p[s:e] for s, e in b]))
-    # packets fill ~30 % of the time, so the median power is noise (complex noise: mean = median / ln 2);
-    # noise over the ~7 MHz receive band -> per 1 MHz
-    pn = np.median(p) / np.log(2) / 7.0
+    # the gaps between packets are noise (>= 20 % of the time even for 5-slot EDR packets): the 10th
+    # percentile of complex-noise power is 0.105 x its mean; noise over the ~7 MHz receive band -> per 1 MHz
+    pn = np.percentile(p, 10) / 0.10536 / 7.0
     return float(10 * np.log10(ps / (pn + 1e-30)))
 
 
-# ================================================================== VSG (signal generator) - BR DH1
+
+# ================================================================== EDR drawing (VSG + VSA)
+EDR_COLS = {"Access code": "#103a24", "Header x3": "#3a2c0e", "Guard": "#262626", "Sync": "#2c1844",
+            "Payload": "#0c2c44", "Trailer": "#3c1418"}
+
+
+def edr_fields(info):
+    """On-air fields of an EDR packet in microseconds from the start of the access code."""
+    nps = int(np.ceil(info["body_bits"] / info["k"]))
+    return [("Access code", 72), ("Header x3", 54), ("Guard", bp.GUARD_US), ("Sync", 11), ("Payload", nps),
+            ("Trailer", 2)]
+
+
+def shade_edr(ax, info, w, ytxt=None, alpha=0.55):
+    x = 0.0
+    for name, d in edr_fields(info):
+        ax.axvspan(x, x + d, color=EDR_COLS[name], alpha=alpha, lw=0, zorder=0)
+        xa, xb = max(x, w[0]), min(x + d, w[1])
+        if ytxt is not None and xb - xa > 3:
+            ax.text((xa + xb) / 2, ytxt, name, ha="center", va="top", fontsize=7, color=SUBINK)
+        x += d
+
+
+def draw_edr_const(ax, r, k, title):
+    ax.clear(); dark_ax(ax)
+    th = np.linspace(0, 2 * np.pi, 200)
+    ax.plot(np.cos(th), np.sin(th), color=GRID, lw=0.8)
+    ideal = np.arange(1, 8, 2) if k == 2 else np.arange(8)
+    ax.plot(np.cos(ideal * np.pi / 4), np.sin(ideal * np.pi / 4), "+", ms=13, mew=1.6, color=MASK_C, zorder=3)
+    if r is not None and len(r.get("const", [])):
+        c = r["const"][:3000]
+        ax.plot(c.real, c.imag, ".", ms=2.2, color=ACCENT, alpha=0.6)
+    ax.set_xlim(-1.45, 1.45); ax.set_ylim(-1.45, 1.45); ax.set_aspect("equal", adjustable="box")
+    grid(ax, "I", "Q"); pane_title(ax, title)
+
+
+def draw_edr_devm(ax, r, k):
+    ax.clear(); dark_ax(ax)
+    L = be.LIM[k]
+    if r is None:
+        grid(ax, "", ""); pane_title(ax, "DEVM")
+        ax.text(0.5, 0.5, "no packets" + ("" if LB["on"] else "\npress LOOPBACK"), transform=ax.transAxes,
+                ha="center", va="center", color=SUBINK, fontsize=11)
+        return
+    dk = r["devm_sym"]; n = np.arange(1, len(dk) + 1)
+    ax.plot(n, dk, ".", ms=2.0, color=ACCENT, label="DEVM per symbol")
+    xs = [1 + i * be.BLOCK for i in range(len(r["blocks"]) + 1)]
+    rm = [b[0] for b in r["blocks"]]
+    if rm:
+        ax.stairs(rm, xs, color=ACCENT2, lw=1.8, label="RMS DEVM per 50-symbol block")
+    for v, ls, nm in ((L["devm_rms"], "--", "RMS"), (L["devm_99"], ":", "99 %"), (L["devm_pk"], "-", "peak")):
+        ax.axhline(v, color=MASK_C, ls=ls, lw=0.9)
+        ax.text(len(dk) + 1, v, f" {nm} {v:.2f}", color=MASK_C, fontsize=6.8, va="center", ha="right")
+    ax.set_xlim(0, len(dk) + 2); ax.set_ylim(0, max(0.42, float(dk.max()) * 1.1))
+    ax.legend(loc="upper left", fontsize=7, facecolor=PANEL, edgecolor=PANEL_E, labelcolor=INK)
+    grid(ax, "DPSK symbol (from the first sync symbol)", "DEVM")
+    pane_title(ax, f"DEVM - last packet  (worst block {max(rm) if rm else 0:.3f}, peak {dk.max():.3f})")
+
+
+def draw_edr_spur(ax, st):
+    if st.pk is None:
+        pk, _ = bg._burst_psd(np.zeros(2048, complex) + 1e-9)
+        draw_psd(ax, "RF spectrum (no packets)", pk, show_bw=False); return
+    draw_psd(ax, "RF spectrum (10 kHz peak) + CA/13 100 kHz RBW points", st.pk, show_bw=False, av_lin=st.av)
+    sp = st.spur_eval()
+    if sp:
+        pdb = 10 * np.log10(sp["P"] / sp["ref"] + 1e-30)
+        ax.plot(sp["f"] / 1e6, pdb, "o", ms=2.6, color=ACCENT2, zorder=4)
+        for sg in (-1, 1):
+            ax.plot([sg * 1.05, sg * 1.45], [-26, -26], color=MASK_C, lw=1.6)
+            ax.text(sg * 1.25, -24, "-26", color=MASK_C, fontsize=7, ha="center")
+        ax.text(0.99, 0.97, f"|M-N|=1: {sp['m1']:.1f} dB   |M-N|=2: {sp['m2']:.1f} dBc",
+                transform=ax.transAxes, ha="right", va="top", fontsize=7.5, color=ACCENT2)
+
+
+# ================================================================== VSG (signal generator) - BR DH1 / EDR
 def build_vsg():
     P = {"axes": [], "texts": []}
     axTL = panel_axes([0.035, 0.52, 0.30, 0.34]); axTR = panel_axes([0.375, 0.52, 0.30, 0.34])
@@ -766,15 +867,15 @@ def build_vsg():
 
     T = lambda x, y, s, **k: P["texts"].append(fig.text(x, y, s, **k))
     T(0.70, 0.905, "VSG CONTROL", fontsize=11, weight="bold", color=LOGO)
-    T(0.70, 0.875, "Packet: BR DH1 · 27-byte payload · GFSK BT 0.5, h 0.32 · test mode",
-      fontsize=7.8, color=SUBINK)
+    pkt_txt = fig.text(0.70, 0.875, "", fontsize=7.8, color=SUBINK); P["texts"].append(pkt_txt)
     T(0.70, 0.845, "Channel", fontsize=9, color=INK)
-    axch = fig.add_axes([0.70, 0.69, 0.28, 0.15], facecolor=PANEL)
+    axch = fig.add_axes([0.70, 0.715, 0.28, 0.125], facecolor=PANEL)
     r_ch = RadioButtons(axch, [c[0] for c in bg.BR_CHANNELS], active=VG["ch_i"], activecolor=ACCENT)
     _style_radio(r_ch, axch)
-    T(0.70, 0.67, "Payload", fontsize=9, color=INK)
-    axpl = fig.add_axes([0.70, 0.535, 0.28, 0.13], facecolor=PANEL)
-    r_pl = RadioButtons(axpl, bg.BR_PAYLOAD_MODES, active=0, activecolor=ACCENT)
+    T(0.70, 0.697, "Packet / payload", fontsize=9, color=INK)
+    axpl = fig.add_axes([0.70, 0.52, 0.28, 0.172], facecolor=PANEL)
+    r_pl = RadioButtons(axpl, [lb for lb, _ in PKT_CHOICES], active=[m for _, m in PKT_CHOICES].index(VG["mode"]),
+                        activecolor=ACCENT)
     _style_radio(r_pl, axpl)
     axtx = fig.add_axes([0.76, 0.495, 0.19, 0.022])
     s_tx = Slider(axtx, "TX level", 0, 89.75, valinit=VG["txg"], valstep=0.25); _style_slider(s_tx)
@@ -783,20 +884,21 @@ def build_vsg():
     T(0.70, 0.17, textwrap.fill(
         "Channels: the RF.TS runs 20 dB BW, modulation, ICFT and drift on Low / Mid / High, and ACP with the "
         "transmitter on ch 3 / Mid / 75. "
-        "AUTO sends PRBS9, 11110000 and 10101010 packets in turn, so the VSA can run every RF.TS "
-        "transmitter test from one stream. Pick a single pattern to look at one test. The VSA follows "
-        "these settings automatically - nothing to set there. Start with a moderate TX level; the VSA "
-        "shows if the signal is too weak (dynamic range) or clipping. EDR and LE will be added once "
-        "BR DH1 is validated on the board.", 66), fontsize=7.8, color=SUBINK, va="bottom")
+        "BR AUTO sends PRBS9, 11110000 and 10101010 packets in turn, so the VSA can run every RF.TS "
+        "transmitter test from one stream. EDR sends maximum-length PRBS9 packets: DH1 for differential "
+        "phase encoding (CA/12), DH5 (the longest) for relative power and in-band spurious (CA/10, CA/13); "
+        "DEVM (CA/11) runs on both. The VSA follows these settings automatically. Start with a moderate TX "
+        "level - EDR's envelope varies, so keep the PA out of compression.", 66),
+      fontsize=7.8, color=SUBINK, va="bottom")
     P["axes"] += [axch, axpl, axtx, axlb]
     P["widgets"] = [r_ch, r_pl, s_tx, b_lb]
     P["widget_axes"] = [axch, axpl, axtx, axlb]
 
     def on_ch(l):
-        VG["ch_i"] = [c[0] for c in bg.BR_CHANNELS].index(l); STATS.reset()
+        VG["ch_i"] = [c[0] for c in bg.BR_CHANNELS].index(l); reset_stats()
 
     def on_pl(l):
-        VG["mode"] = l; STATS.reset()
+        VG["mode"] = dict(PKT_CHOICES)[l]; reset_stats()
     r_ch.on_clicked(on_ch); r_pl.on_clicked(on_pl)
     s_tx.on_changed(lambda v: VG.update(txg=float(v)))
     cache = {"key": None}
@@ -805,11 +907,18 @@ def build_vsg():
         refresh_lb_buttons(); cache["key"] = None
 
     def update():
-        pats = bg.br_patterns_for(VG["mode"])
-        feat = pats[int(time.time() / 2.5) % len(pats)]               # AUTO: rotate the preview
         mode_txt.set_text(f"VSG · {vg_cfg_text()}")
         set_status("TX ON" if (LB["on"] and not SIM) else ("LOOPBACK" if LB["on"] else "READY"),
                    FAIL_C if (LB["on"] and not SIM) else (PASS_C if LB["on"] else ACCENT))
+        if edr():
+            key = (VG["ch_i"], VG["mode"], LB["on"])
+            if key != cache["key"]:
+                cache["key"] = key
+                update_edr()
+            return
+        pkt_txt.set_text("Packet: BR DH1 · 27-byte payload · GFSK BT 0.5, h 0.32 · test mode")
+        pats = bg.br_patterns_for(VG["mode"])
+        feat = pats[int(time.time() / 2.5) % len(pats)]               # AUTO: rotate the preview
         key = (VG["ch_i"], VG["mode"], feat)
         if key == cache["key"]:
             return
@@ -864,6 +973,44 @@ def build_vsg():
         readout(axBR, "GENERATED PACKET", rows,
                 ("LOOPBACK ON" if LB["on"] else "LOOPBACK OFF", PASS_C if LB["on"] else IDLE_C))
 
+    def update_edr():
+        pt = be.ptype_of(VG["mode"])
+        pkt, info = be.edr_packet(pt)
+        k = info["k"]; mod = "pi/4-DQPSK" if k == 2 else "8DPSK"
+        pkt_txt.set_text(f"Packet: EDR {pt} · {info['len']}-byte PRBS9 · {mod}, SRRC 0.4 · test mode")
+        x = np.asarray(pkt)
+        pk, _ = bg._burst_psd(x[2 * bp.SPS:-2 * bp.SPS])
+        draw_psd(axTL, f"Generated spectrum (EDR {pt}, PRBS9)", pk, show_bw=False)
+        # envelope at the GFSK -> DPSK switch (t = 0 at the start of the access code)
+        t = np.arange(len(x)) / bp.SPS - 2.0
+        w = (t >= 112) & (t <= 176)
+        env = np.abs(x)
+        axTR.clear(); dark_ax(axTR); shade_edr(axTR, info, (112, 176), ytxt=1.72)
+        trace(axTR, t[w], env[w], ACCENT, lw=1.1)
+        tr = (info["ref_sample"] - 2 * bp.SPS) / bp.SPS                 # reference-symbol centre
+        ts = tr + np.arange(int(176 - tr))
+        axTR.plot(ts, env[np.round((ts + 2) * bp.SPS).astype(int)], "o", ms=3, color=LOGO)
+        axTR.set_xlim(112, 176); axTR.set_ylim(0, 1.8)
+        grid(axTR, "time from packet start (us)", "envelope |x|")
+        pane_title(axTR, "GFSK -> guard 5 us -> sync (ref + 10 symbols) -> payload")
+        r = be.analyse_burst(np.r_[np.zeros(200), x * 0.6, np.zeros(200)], k)
+        draw_edr_const(axBL, r, k, f"Symbol constellation (differential) - {mod}")
+        dur = len(x) / bp.SPS - 4
+        slots = pt[-1]
+        rows = [("Packet type", f"{pt} (TYPE {info['type']:04b})", f"{slots} slot{'s' if slots != '1' else ''}", None),
+                ("Access code", "LAP 9E8B33 (GIAC)", "72 bits GFSK", None),
+                ("Header", "LT_ADDR 1  HEC", "UAP 0x47", None),
+                ("Guard + sync", f"{bp.GUARD_US:.0f} us + 11 sym", "ref + 10 DPSK", None),
+                ("Payload", f"{info['len']} B PRBS9", "no whitening", None),
+                ("Payload hdr", f"LLID 10  LEN {info['len']}", "16 bits", None),
+                ("Payload CRC", "CRC-16 (UAP)", "libbtbb-exact", None),
+                ("Modulation", f"{mod} 1 Msym/s", "SRRC 0.4", None),
+                ("Packet length", f"{dur:.0f} us", f"grid {be.PERIOD_US[slots]} us", None),
+                ("Channel", f"{vg_freq()/1e6:.0f} MHz", f"ch {bg.BR_CHANNELS[VG['ch_i']][1]}", None),
+                ("DEVM (ideal)", f"{max(b[0] for b in r['blocks']):.3f}", "filter ISI only", None)]
+        readout(axBR, "GENERATED PACKET", rows,
+                ("LOOPBACK ON" if LB["on"] else "LOOPBACK OFF", PASS_C if LB["on"] else IDLE_C), row_h=0.062)
+
     P["on_show"] = on_show; P["update"] = update
     return P
 
@@ -888,12 +1035,12 @@ def build_vsa():
     P["axes"] += [axlb, axrs, axsw, axcl, axvw]
     P["widgets"] = [b_lb, b_rs, b_sw, b_cl, b_vw]
     P["widget_axes"] = [axlb, axrs, axsw, axcl, axvw]
-    b_rs.on_clicked(lambda e: (STATS.reset(), SWEEP.update(view="spectrum")))
+    b_rs.on_clicked(lambda e: (reset_stats(), SWEEP.update(view="spectrum")))
     b_sw.on_clicked(lambda e: SWEEP.update(run=True))
     b_cl.on_clicked(lambda e: CAL.update(run=True))
 
     def next_view(_=None):
-        views = ["spectrum"] + (["sweep"] if STATS.sweep else []) + (["cal"] if CAL["res"] else [])
+        views = ["spectrum"] + (["sweep"] if cur_stats().sweep else []) + (["cal"] if CAL["res"] else [])
         SWEEP["view"] = views[(views.index(SWEEP["view"]) + 1) % len(views)] if SWEEP["view"] in views else "spectrum"
     b_vw.on_clicked(next_view)
     cfg = {"key": None}
@@ -904,7 +1051,7 @@ def build_vsa():
     def update():
         key = (VG["ch_i"], VG["mode"])
         if key != cfg["key"]:
-            STATS.reset(); cfg["key"] = key
+            reset_stats(); cfg["key"] = key
         follow.set_text("Follows VSG:  " + vg_cfg_text())
         mode_txt.set_text("VSA · " + vg_cfg_text())
         n8 = int(0.03 * bp.FS)
@@ -920,7 +1067,7 @@ def build_vsa():
                 VA["rxg"] = min(76.0, VA["rxg"] + 3)
         m_ch = bg.BR_CHANNELS[VG["ch_i"]][1]
         if not VA["clip"]:
-            STATS.add_capture(x8, VG["mode"], m_ch)
+            cur_stats().add_capture(x8, VG["mode"], m_ch)
         def _st(t):
             set_status(t, ACCENT); fig.canvas.draw_idle(); plt.pause(0.001) if not SELFTEST else None
         if SWEEP["run"]:
@@ -943,6 +1090,8 @@ def build_vsa():
                           + ("   ADC CLIPPING" if VA["clip"] else "") + "\n"
                           f"dynamic range {drs}" + ("   (need >= 45 dB for ACP)" if (dr and dr < 45) else "")
                           + "\n" + cal_status_text())
+        if edr():
+            update_edr(m_ch); return
         # ---- spectrum ----
         sp = STATS.spec_pattern()
         if SWEEP["view"] == "sweep" and STATS.sweep:
@@ -1026,6 +1175,61 @@ def build_vsa():
               "  shown relative to the carrier = assumes 0 dBm output.",
               "  'ACP sweep' measures every channel (spec CA/06);",
               "  run it with the VSG on ch 3, Mid or ch 75."]
+        demod.set_text("\n".join(L))
+
+    def update_edr(m_ch):
+        st = ESTATS; k = be.bits_per_sym(VG["mode"]); pt = be.ptype_of(VG["mode"])
+        if SWEEP["view"] == "sweep" and st.sweep:
+            draw_sweep(axTL)
+        elif SWEEP["view"] == "cal" and CAL["res"]:
+            draw_cal(axTL)
+        else:
+            draw_edr_spur(axTL, st)
+        r = st.last
+        mod = "pi/4-DQPSK" if k == 2 else "8DPSK"
+        rm = max(b[0] for b in r["blocks"]) if r and r["blocks"] else None
+        draw_edr_const(axTR, r, k, f"Differential constellation - last packet ({mod})")
+        if rm is not None:
+            axTR.text(0.98, 0.03, f"RMS DEVM {rm:.3f}", transform=axTR.transAxes, ha="right", va="bottom",
+                      fontsize=8, color=ACCENT2)
+        draw_edr_devm(axBL, r, k)
+        summ = st.summary(m_ch)
+        rows = [(f"{tid} {nm}"[:30], v, lim, ok) for tid, nm, v, lim, ok in summ]
+        oks = [ok for *_, ok in summ if ok is not None]
+        c = st.counts()
+        n_tests = sum(1 for tid, *_ in summ if tid != "info")
+        if not c["bursts"]:
+            verdict = ("NO PACKETS - LOOPBACK OFF" if not LB["on"] else "WAITING FOR PACKETS", IDLE_C)
+        elif False in oks:
+            verdict = ("FAIL", FAIL_C)
+        elif len(oks) < n_tests:
+            verdict = (f"PASS  ({len(oks)}/{n_tests} tests complete)", PASS_C)
+        else:
+            verdict = (f"PASS  - all {n_tests} tests", PASS_C)
+        readout(axBR, f"RF.TS EDR TRANSMITTER TESTS  ({pt})", rows, verdict, fs=6.9, row_h=0.056, top=0.81)
+        set_status(verdict[0].split()[0] if c["bursts"] else ("IDLE" if not LB["on"] else "WAITING"), verdict[1])
+        L = []
+        if r:
+            dhex = " ".join(f"{b:02X}" for b in r["data"][:9])
+            tname = {v[0]: kk for kk, v in bp.EDR_MODES.items() if v[1] == k}.get(r["type"], "?")
+            L += ["DEMODULATION  (last packet)",
+                  f"Access code  LAP 9E8B33   sync err {r.get('sync_errors', 0)}",
+                  f"Header       LT_ADDR {r['lt_addr']}  TYPE {r['type']:04b} ({tname})  HEC {'OK' if r['hec_ok'] else 'BAD'}",
+                  f"Sync seq.    {'OK' if r['sync_ok'] else 'BAD'}  (quality {r['sync_quality']:.3f})",
+                  f"Payload hdr  LLID {r['llid']:02b}  FLOW {r['pflow']}  LEN {r['len']}",
+                  f"Payload      {dhex} ..",
+                  f"PRBS9 errors {r['bit_errors']}    CRC-16 {'OK' if r['crc_ok'] else 'BAD'}",
+                  f"wi {r['wi_khz']:+.1f} kHz ({r['wi_bits']} hdr bits)  DPSK-GFSK {r['rel_db']:+.2f} dB"]
+        else:
+            L += ["DEMODULATION  (last packet)", "  - no packet decoded yet -"]
+        per = f"{100 * c['per']:.1f} %" if c["per"] is not None else "-"
+        ber = f"{c['ber']:.1e}" if c["ber"] else ("0" if c["ber"] == 0 else "-")
+        L += ["", f"Packets   {c['bursts']} rx   CRC ok {c['crc']}   PER {per}",
+              f"Bit errors {st.bit_err} / {st.bit_tot}   BER {ber}",
+              f"DEVM blocks {c['blocks']} (200 needed)   CA/12 pkts {c['pe']} (100)", "",
+              "* -20 / -40 dBm limits shown relative to the carrier",
+              "  (assumes 0 dBm output). 'ACP sweep' covers",
+              "  |M-N| >= 3 (CA/13) across the band."]
         demod.set_text("\n".join(L))
 
     P["on_show"] = on_show; P["update"] = update
@@ -1690,35 +1894,47 @@ if SELFTEST:
                 fig.savefig(os.path.join(outdir, f"1_sim_m{mi}_{pat}_s{step + 1}.png"), dpi=80, facecolor=FIG_BG)
     print("simulation images done")
     for i, m in enumerate(bg.BR_PAYLOAD_MODES):
-        VG["mode"] = m; STATS.reset()
+        VG["mode"] = m; reset_stats()
         render_tab_png("vg", os.path.join(outdir, f"3_vsg_{i}.png"), 1)
         render_tab_png("an", os.path.join(outdir, f"2_vsa_{i}.png"), 5)
         print("   ", m, STATS.counts(), [(nm, v, ok) for _, nm, v, _, ok in STATS.summary(39)])
-    VG["mode"] = bg.BR_PAYLOAD_MODES[0]; STATS.reset()
+    for i, m in enumerate(be.EDR_MODES):
+        VG["mode"] = m; reset_stats()
+        render_tab_png("vg", os.path.join(outdir, f"3_vsg_edr_{i}.png"), 1)
+        render_tab_png("an", os.path.join(outdir, f"2_vsa_edr_{i}.png"), 6 if "DH1" in m else 2)
+        print("   ", m, ESTATS.counts(), [(nm, v, ok) for _, nm, v, _, ok in ESTATS.summary(39)])
+    VG["mode"] = be.EDR_MODES[2]; VG["txg"] = 84.0; reset_stats()            # TX driven into compression
+    render_tab_png("an", os.path.join(outdir, "2_vsa_edr_compressed.png"), 6)
+    print("    3-DH1 at TX 84:", [(nm, v, ok) for _, nm, v, _, ok in ESTATS.summary(39)])
+    VG["txg"] = 60.0
+    VG["mode"] = be.EDR_MODES[1]; reset_stats(); SWEEP["run"] = True        # CA/13 |M-N| >= 3 on 2-DH5
+    render_tab_png("an", os.path.join(outdir, "2_vsa_edr_sweep.png"), 2)
+    print("    EDR sweep:", ESTATS.sweep["eval"], [(nm, v, ok) for _, nm, v, _, ok in ESTATS.summary(39)][-2:])
+    VG["mode"] = bg.BR_PAYLOAD_MODES[0]; reset_stats(); SWEEP["view"] = "spectrum"
     SWEEP["run"] = True
     render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_mid.png"), 5)
     print("    ACP sweep (mid):", STATS.sweep["eval"])
-    VG["ch_i"] = 1; STATS.reset(); SWEEP.update(run=True)                 # spec ACP channel 3
+    VG["ch_i"] = 1; reset_stats(); SWEEP.update(run=True)                 # spec ACP channel 3
     render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_ch3.png"), 4)
     print("    ACP sweep (ch 3):", STATS.sweep["eval"])
-    VG["ch_i"] = bg.BR_DEFAULT_CH; STATS.reset(); CAL["run"] = True       # loopback CAL
+    VG["ch_i"] = bg.BR_DEFAULT_CH; reset_stats(); CAL["run"] = True       # loopback CAL
     render_tab_png("an", os.path.join(outdir, "2_vsa_cal.png"), 3)
     for p in CAL["res"]["points"]:
         print(f"    CAL ch {p['ch']:2d}: leak {p['leak_before_dbc']:.1f} -> {p['leak_after_dbc']:.1f}   "
               f"image {p['img_before_dbc']:.1f} -> {p['img_after_dbc']:.1f} dBc   level {p['tone_dbfs']:.1f} dBFS")
     print("    CAL flat", CAL["res"]["flatness_db"], "lin", CAL["res"]["rx_gain_dev_db"], "nf", CAL["res"]["noise_dbfs_1mhz"])
-    STATS.reset(); SWEEP["view"] = "spectrum"
+    reset_stats(); SWEEP["view"] = "spectrum"
     render_tab_png("an", os.path.join(outdir, "2_vsa_after_cal.png"), 5)
     print("    AUTO after CAL", STATS.counts(), [(nm, v, ok) for _, nm, v, _, ok in STATS.summary(39)])
     SWEEP["run"] = True
     render_tab_png("an", os.path.join(outdir, "2_vsa_acp_sweep_mid_after_cal.png"), 4)
     print("    ACP sweep (mid, after CAL):", STATS.sweep["eval"])
-    VG["ch_i"] = 0; STATS.reset(); SWEEP["view"] = "spectrum"            # ch 0: nearby traffic flag
+    VG["ch_i"] = 0; reset_stats(); SWEEP["view"] = "spectrum"            # ch 0: nearby traffic flag
     render_tab_png("an", os.path.join(outdir, "2_vsa_ch0_interference.png"), 6)
     print("    ch 0 interference flags:", STATS.intf)
     VG["ch_i"] = bg.BR_DEFAULT_CH
     VG["mode"] = bg.BR_PAYLOAD_MODES[0]
-    LB["on"] = False; STATS.reset(); refresh_lb_buttons()
+    LB["on"] = False; reset_stats(); refresh_lb_buttons()
     render_tab_png("an", os.path.join(outdir, "2_vsa_loopback_off.png"), 2)
     LB["on"] = True; refresh_lb_buttons()
     render_tab_png("sn", os.path.join(outdir, "4_sniffer.png"))

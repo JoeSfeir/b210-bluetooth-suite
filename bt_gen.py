@@ -453,19 +453,23 @@ _AC_IDEAL = _ideal_al(_AC_BITS)
 _TAU = np.arange(-1.0, 1.0001, 0.1)
 
 
-def br_analyse_burst(x, lap=bp.LAP_DEFAULT, uap=bp.UAP_DEFAULT):
-    """Decode one DH1 burst and measure it the RF.TS way."""
+def frac_delay(x, d):
+    """x delayed by -d samples (x[n + d]), band-limited (FFT phase ramp): exact fractional timing."""
+    N = len(x); kf = np.fft.fftfreq(N) * N
+    return np.fft.ifft(np.fft.fft(x) * np.exp(2j * np.pi * kf * d / N))
+
+
+def ac_timing(x):
+    """Access-code timing on the RF.TS measurement-filtered signal.  Returns (xf, t0f): t0f is the
+    (fractional) sample where access-code bit 0 starts, or (xf, None) if no access code is found."""
     S = _SPS
-    r = {"ok": False, "stage": "sync"}
-    if len(x) < 160 * S:
-        return r
     xf = meas_filter(x)
     f = bp.inst_freq(xf)
     w0, w1 = S, 70 * S                                   # access code minus its edge bits
     tpl = _AC_IDEAL[w0:w1] - np.mean(_AC_IDEAL[w0:w1])
     nsr = min(len(f) - len(tpl), 62 * S)
     if nsr <= 0:
-        return r
+        return xf, None
     c = np.correlate(f[:nsr + len(tpl)] - np.median(f[:80 * S]), tpl, mode="valid")
     t0 = int(np.argmax(c)) - w0                          # sample where access-code bit 0 starts
     # ---- fractional bit timing (timing reference p0): the complex signal is delayed exactly
@@ -484,10 +488,22 @@ def br_analyse_burst(x, lap=bp.LAP_DEFAULT, uap=bp.UAP_DEFAULT):
         if den > 0:
             tau += 0.5 * (a - cc) / den * (_TAU[1] - _TAU[0])
     t0f = t0 + tau
-    if t0f < 1:
+    return xf, (t0f if t0f >= 1 else None)
+
+
+def br_analyse_burst(x, lap=bp.LAP_DEFAULT, uap=bp.UAP_DEFAULT):
+    """Decode one DH1 burst and measure it the RF.TS way."""
+    S = _SPS
+    r = {"ok": False, "stage": "sync"}
+    if len(x) < 160 * S:
         return r
+    xf, t0f = ac_timing(x)
+    if t0f is None:
+        return r
+    w0, w1 = S, 70 * S
+    N = len(xf)
     L = int(N - np.ceil(t0f) - 2)
-    fa = aligned(t0f)[:L]                                # bit-aligned frequency track
+    fa = bp.inst_freq(frac_delay(xf, t0f))[:L]           # bit-aligned frequency track
     r["t0f"] = float(t0f)
     if L < (72 + 54 + 8) * S + S:
         return r

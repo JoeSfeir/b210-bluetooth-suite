@@ -30,9 +30,17 @@ The **Simulation** tab animates exactly this chain, one block at a time.
   so the board's own LO leakage is removed before analysis.
 - Also keeps generators/analysers for LE 1M/2M, LE Coded S=2/S=8 and Channel Sounding, for the next steps.
 
+### `bt_edr.py` — EDR transmitter test engine (VSA / VSG)
+- `edr_sequence()` builds the VSG stream: 2-DH1 / 2-DH5 / 3-DH1 / 3-DH5, maximum-length PRBS9, on the slot grid.
+- `analyse_burst()` decodes one EDR packet (access code, header, sync sequence, payload header, CRC, PRBS9
+  compare) and measures it the RF.TS way: ω_i from the header, P_DPSK − P_GFSK, DEVM per 50-symbol block
+  with per-block ε / ω (`devm_blocks()`, Core spec Appendix C), and the gated 100 kHz-RBW in-band spurious trace.
+- `EDRStats` accumulates packets into the CA/10 – CA/13 table (200 DEVM blocks, 100 packets for CA/12).
+
 ### `bt_phy.py` — Bluetooth BR/EDR physical layer
 - Builds packets: access code (sync word from a LAP via a BCH(64,30) code), FEC-1/3 header with HEC,
-  payload + CRC-16 (HEC and CRC verified bit-exact against libbtbb), then GFSK (BR) or GFSK header + π/4-DQPSK / 8DPSK payload (EDR).
+  payload + CRC-16 (HEC and CRC verified bit-exact against libbtbb), then GFSK (BR) or GFSK header + 5 µs guard +
+  sync sequence + π/4-DQPSK / 8DPSK payload + trailer (EDR, single- and multi-slot types).
 - Analyses received bursts: timing, carrier offset (ICFT), drift, frequency deviation, header/payload
   decode, HEC/CRC check, EDR DEVM (RMS / peak / 99%), constellation, relative power.
 - Key constants: `SPS = 8` samples/symbol, `FS = 8 MS/s`, GFSK `h = 0.32`, `BT = 0.5`.

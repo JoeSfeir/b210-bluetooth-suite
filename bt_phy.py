@@ -7,7 +7,9 @@ Analyses received bursts: timing, carrier offset, drift, frequency deviation, he
                           HEC/CRC check, EDR DEVM (RMS / peak / 99 %), constellation, relative power.
 
 Simplifications (tested end-to-end in simulation, not against certified test equipment):
-whitening off (as in test mode), single-slot packets (DH1 / 2-DH1 / 3-DH1), fixed EDR sync sequence.
+whitening off (as in test mode).  EDR timing follows Core spec Vol 2 Part B 6.4 / Part A 3.2: 5 us guard
+(header end -> reference symbol), reference + 10 sync symbols, payload, trailer of two all-zero symbols,
+SRRC (roll-off 0.4) pulses at 1 Msym/s.
 """
 import numpy as np
 from scipy import signal
@@ -26,7 +28,14 @@ MODES = {  # name: (TYPE code, bits/symbol for payload (1 = GFSK), max payload b
     "EDR 2-DH1 (2 Mb/s pi/4-DQPSK)": (0b0100, 2, 54),
     "EDR 3-DH1 (3 Mb/s 8DPSK)": (0b1000, 3, 83),
 }
+# multi-slot EDR ACL packets (ptt = 1): used by the VSG/VSA, not by the step-by-step walkthrough
+EDR_MODES = {
+    "2-DH1": (0b0100, 2, 54), "2-DH3": (0b1010, 2, 367), "2-DH5": (0b1110, 2, 679),
+    "3-DH1": (0b1000, 3, 83), "3-DH3": (0b1011, 3, 552), "3-DH5": (0b1111, 3, 1021),
+}
+ALL_MODES = {**MODES, **EDR_MODES}
 PATTERNS = ["PRBS9", "11110000", "10101010"]
+GUARD_US = 5.0               # EDR guard: end of the last header symbol -> start of the reference symbol
 
 
 # ------------------------------------------------------------------ bits helpers (LSB first)
@@ -179,9 +188,19 @@ def steps_to_bits(steps, k):
     return out
 
 
+def edr_symbol_steps(body_bits, k):
+    """Phase steps (x pi/4) after the reference symbol: 10 sync, payload (zero-padded to a whole
+    symbol), and the trailer = two symbols of all-zero bits."""
+    return SYNC_STEPS + dpsk_steps(body_bits, k) + dpsk_steps([0] * (2 * k), k)
+
+
+_HOLD = 8                    # constant-phase symbols ahead of the reference: fill the guard smoothly
+
+
 def build_packet(mode, pattern="PRBS9", lap=LAP_DEFAULT, uap=UAP_DEFAULT, lt_addr=1, nbytes=None):
-    """Complex baseband samples at 8 MS/s, plus a dict describing the packet."""
-    ptype, k, maxlen = MODES[mode]
+    """Complex baseband samples at 8 MS/s, plus a dict describing the packet.
+    For EDR, info["ref_sample"] is the sample of the reference-symbol centre."""
+    ptype, k, maxlen = ALL_MODES[mode]
     n = maxlen if nbytes is None else min(nbytes, maxlen)
     data = payload_bytes(pattern, n)
     ac = access_code_bits(lap)
@@ -203,20 +222,35 @@ def build_packet(mode, pattern="PRBS9", lap=LAP_DEFAULT, uap=UAP_DEFAULT, lt_add
         bits = ac + hdr3
         ph, last = gfsk_phase([0] * 2 + bits)
         g = np.exp(1j * ph)
-        gfsk_len = len(g)
-        guard = np.exp(1j * last) * np.ones(5 * SPS)
-        steps = [0] + SYNC_STEPS + dpsk_steps(body, k) + [0, 0]       # ref + sync + payload + trailer
+        gfsk_len = len(g)                                          # = end of the last header symbol
+        # DPSK symbols: _HOLD symbols at the header's final phase, the reference symbol, then the rest.
+        # Reference-symbol centre = header end + guard + half a symbol (symbol grid kept from the GFSK).
+        steps = [0] * (_HOLD + 1) + edr_symbol_steps(body, k)
         sym = np.exp(1j * (last + np.cumsum(np.array(steps) * np.pi / 4)))
         up = np.zeros(len(sym) * SPS, complex)
         up[::SPS] = sym
-        d = np.convolve(up, RRC, mode="full")
-        d = d / np.sqrt(np.mean(np.abs(d[len(RRC):-len(RRC)]) ** 2))   # same mean power as GFSK
-        x = np.concatenate((g, guard, d))
+        d = np.convolve(up, RRC, mode="full")                       # symbol i peaks at i*SPS + len(RRC)//2
+        ref = gfsk_len + int(round((GUARD_US + 0.5) * SPS))
+        d0 = ref - (_HOLD * SPS + len(RRC) // 2)                    # x index of d[0] (inside the GFSK part)
+        nd = len(d)                                                 # full tail after the trailer (ramp-down)
+        lvl = np.sqrt(np.mean(np.abs(d[len(RRC) + _HOLD * SPS:nd - 2 * len(RRC)]) ** 2))
+        d = d / lvl                                             # same mean power as the GFSK part
+        x = np.zeros(d0 + nd, complex)
+        x[:gfsk_len] = g
+        x[gfsk_len:] = np.exp(1j * last)                            # guard: unmodulated carrier ...
+        cf = int(3 * SPS)                                           # ... cross-faded into the DPSK over 3 us
+        w = np.sin(np.linspace(0, np.pi / 2, cf)) ** 2
+        seg = slice(gfsk_len, gfsk_len + cf)
+        x[seg] = x[seg] * (1 - w) + d[gfsk_len - d0:gfsk_len - d0 + cf] * w
+        x[gfsk_len + cf:] = d[gfsk_len - d0 + cf:]
+        n_sym = len(steps) - _HOLD                                  # reference .. last trailer symbol
     env = np.ones(len(x))
     env[:ramp] = np.sin(np.linspace(0, np.pi / 2, ramp)) ** 2
     env[-ramp:] = env[:ramp][::-1]
     info = {"mode": mode, "k": k, "type": ptype, "lap": lap, "uap": uap, "len": n, "data": data,
             "gfsk_samples": gfsk_len, "pattern": pattern}
+    if k > 1:
+        info.update(ref_sample=ref, n_sym=n_sym, body_bits=len(body))
     return (x * env).astype(np.complex64), info
 
 
@@ -233,7 +267,7 @@ def build_tx_buffer(mode, pattern, period_us=1250, n_packets=40, amp=0.6):
 def find_bursts(x, min_us=60):
     p = np.abs(x) ** 2
     pe = np.convolve(p, np.ones(64) / 64, mode="same")          # 8 us smoothing
-    floor = np.median(pe)
+    floor = np.percentile(pe, 10)                                # noise: works for EDR DH5 (~77 % duty) too
     peak = np.percentile(pe, 99.5)
     if peak < floor * 6:
         return []
@@ -343,7 +377,7 @@ def analyse_burst(x, lap=LAP_DEFAULT, uap=UAP_DEFAULT, k_hint=None):
     xc = x * np.exp(-2j * np.pi * off * np.arange(len(x)) / FS)     # remove carrier offset
     y = np.convolve(xc, RRC, mode="full")                           # matched filter
     gd = (len(RRC) - 1)                                             # total delay of TX+RX RRC
-    exp0 = pos + 5 * SPS + gd                                       # expected ref-symbol sample
+    exp0 = pos + int(GUARD_US * SPS) + gd // 2                      # expected ref-symbol sample
     best, bpos = -1, exp0
     sync = np.array(SYNC_STEPS)
     for d in range(-3 * SPS, 3 * SPS + 1):
@@ -406,10 +440,15 @@ def analyse_burst(x, lap=LAP_DEFAULT, uap=UAP_DEFAULT, k_hint=None):
         a2 += np.sum(np.abs(aa) ** 2)
         per += list(np.abs(e) / np.abs(aa))
         pts.append(rr)
-    per = np.array(per)
-    r["devm_rms_pct"] = float(np.sqrt(e2 / a2) * 100)
-    r["devm_peak_pct"] = float(per.max() * 100)
-    r["devm_99_pct"] = float(np.percentile(per, 99) * 100)
+    # DEVM as defined in Core Vol 2 Part A Appendix C (50-symbol blocks, w0 optimised per block)
+    import bt_edr                                                   # (late import: bt_edr builds on bt_phy)
+    nblk = max(1, (len(s) - 1) // 50)
+    if len(s) - 1 < 50:
+        return r
+    blocks, dk = bt_edr.devm_blocks(lambda e: s, steps, 1, nblk, lim_eps=[0.0])
+    r["devm_rms_pct"] = float(max(b[0] for b in blocks) * 100)
+    r["devm_peak_pct"] = float(dk.max() * 100)
+    r["devm_99_pct"] = float(np.percentile(dk, 99) * 100)
     r["const"] = np.concatenate(pts) if pts else np.array([])
     r["ok"] = True
     return r

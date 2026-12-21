@@ -68,6 +68,19 @@ RF A  TX/RX ──► 20–40 dB attenuator ──► RF B  RX2
    −5 dBFS the receiver was driven too hard: ACP in view rose from −60 to −42 dBc.)
 4. Repeat. Statistics accumulate until each test has ≥ 10 packets, then a verdict is shown.
 
+### EDR in the VSG / VSA
+
+Pick an **EDR** packet in the VSG (2-DH1, 2-DH5, 3-DH1, 3-DH5; maximum-length PRBS9). The VSA switches to
+the EDR table by itself:
+
+- **DH1** packets fill CA/12 (differential phase encoding needs 100 packets, ~5 captures) and DEVM.
+- **DH5** packets (the longest) are the RF.TS choice for CA/10 relative power and CA/13 in-band spurious;
+  one capture already gives > 200 DEVM blocks.
+- **ACP sweep** with an EDR packet selected gives CA/13 |M−N| ≥ 3 across the band.
+- Unlike BR (constant envelope), EDR's envelope varies by several dB, so **TX level matters**: too much
+  and the amplifier compresses — DEVM rises (8DPSK fails first, limit 0.13) and the ±1 MHz spurious test
+  fails. If that happens, lower the TX level; the VSA's auto RX gain follows.
+
 ---
 
 ## 2. Limitation: noise figure and dynamic range
